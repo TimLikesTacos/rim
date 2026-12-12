@@ -1,14 +1,20 @@
 //! rim-term: draws an `Editor` with ratatui. Read-only over editor state.
 
+mod diagnostics;
+mod status;
+mod text;
+pub mod theme;
+
 use ratatui::DefaultTerminal;
 use ratatui::Frame;
 use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use rim_core::{Editor, HighlightSpan, MessageKind, Mode};
+use rim_core::{Diagnostic, Editor, HighlightSpan, Mode, Position};
+
+pub use text::{hscroll, visual_col};
 
 /// Enter raw mode + alternate screen. Installs a panic hook that restores the terminal.
 pub fn init() -> DefaultTerminal {
@@ -38,6 +44,20 @@ pub fn text_height(total_height: u16) -> usize {
 }
 
 pub fn draw(frame: &mut Frame, editor: &Editor, highlights: &[HighlightSpan]) {
+    // TODO(integrator): replace with `(editor.selection(), editor.mode == Mode::VisualLine)`.
+    let (selection, linewise) = (None, false);
+    draw_with_selection(frame, editor, highlights, selection, linewise);
+}
+
+/// Like [`draw`], with an explicit visual selection (normalized, inclusive
+/// end). `linewise` selects whole lines.
+pub fn draw_with_selection(
+    frame: &mut Frame,
+    editor: &Editor,
+    highlights: &[HighlightSpan],
+    selection: Option<(Position, Position)>,
+    linewise: bool,
+) {
     let [text_area, status_area, cmd_area] = Layout::vertical([
         Constraint::Min(1),
         Constraint::Length(1),
@@ -45,131 +65,336 @@ pub fn draw(frame: &mut Frame, editor: &Editor, highlights: &[HighlightSpan]) {
     ])
     .areas(frame.area());
 
-    draw_text(frame, text_area, editor, highlights);
-    draw_status(frame, status_area, editor);
-    draw_bottom(frame, cmd_area, editor);
+    draw_text(frame, text_area, editor, highlights, selection, linewise);
+    status::draw_status(frame, status_area, editor, status::spinner_now());
+    status::draw_bottom(frame, cmd_area, editor);
 }
 
-fn gutter_width(editor: &Editor) -> u16 {
+/// Width of the line-number part of the gutter (0 when disabled).
+fn number_width(editor: &Editor) -> usize {
     if !editor.config.editor.line_numbers {
         return 0;
     }
-    let digits = editor.buffer.line_count().to_string().len().max(3);
-    digits as u16 + 1
+    (editor.buffer.line_count().to_string().len() + 1).max(3)
 }
 
-fn draw_text(frame: &mut Frame, area: Rect, editor: &Editor, _highlights: &[HighlightSpan]) {
-    let tab = editor.config.editor.tab_width.max(1);
-    let gutter = gutter_width(editor);
-    let buf = &editor.buffer;
-    let mut lines = Vec::with_capacity(area.height as usize);
+/// Total gutter width: sign column, line numbers, one space.
+fn gutter_width(editor: &Editor) -> u16 {
+    (1 + number_width(editor) + 1) as u16
+}
 
+fn gutter(editor: &Editor, diags: &[&Diagnostic], line_idx: usize) -> Vec<Span<'static>> {
+    let sign = match diagnostics::sign(diags, line_idx) {
+        Some((c, style)) => Span::styled(c.to_string(), style),
+        None => Span::raw(" "),
+    };
+    let width = number_width(editor);
+    let cursor_line = editor.cursor.line;
+    let n = if editor.config.editor.relative_line_numbers && line_idx != cursor_line {
+        line_idx.abs_diff(cursor_line)
+    } else {
+        line_idx + 1
+    };
+    let style = if line_idx == cursor_line {
+        theme::line_number_current()
+    } else {
+        theme::line_number()
+    };
+    let number = if width > 0 {
+        format!("{n:>width$} ")
+    } else {
+        " ".to_string()
+    };
+    vec![sign, Span::styled(number, style)]
+}
+
+/// Highlights for `line`, assuming `all` is sorted by line.
+fn line_highlights(all: &[HighlightSpan], line: usize) -> &[HighlightSpan] {
+    let start = all.partition_point(|h| h.line < line);
+    let len = all[start..].partition_point(|h| h.line == line);
+    &all[start..start + len]
+}
+
+fn draw_text(
+    frame: &mut Frame,
+    area: Rect,
+    editor: &Editor,
+    highlights: &[HighlightSpan],
+    selection: Option<(Position, Position)>,
+    linewise: bool,
+) {
+    let tab = editor.config.editor.tab_width.max(1);
+    let buf = &editor.buffer;
+    let gutter_w = gutter_width(editor);
+    let text_w = (area.width.saturating_sub(gutter_w)) as usize;
+    let cursor_line = buf.line_string(editor.cursor.line);
+    let hscroll = text::hscroll(&cursor_line, editor.cursor.col, tab, text_w);
+    let diags: Vec<&Diagnostic> = editor.buffer_diagnostics().collect();
+
+    let mut lines = Vec::with_capacity(area.height as usize);
     for row in 0..area.height as usize {
         let line_idx = editor.scroll + row;
-        let mut spans = Vec::new();
         if line_idx >= buf.line_count() {
-            spans.push(Span::styled("~", Style::default().fg(Color::DarkGray)));
-        } else {
-            if gutter > 0 {
-                let n = if editor.config.editor.relative_line_numbers
-                    && line_idx != editor.cursor.line
-                {
-                    line_idx.abs_diff(editor.cursor.line)
-                } else {
-                    line_idx + 1
-                };
-                let style = if line_idx == editor.cursor.line {
-                    Style::default().fg(Color::Yellow)
-                } else {
-                    Style::default().fg(Color::DarkGray)
-                };
-                spans.push(Span::styled(
-                    format!("{n:>w$} ", w = gutter as usize - 1),
-                    style,
-                ));
-            }
-            // TODO(ui agent): apply highlight spans + diagnostic underlines.
-            spans.push(Span::raw(expand_tabs(&buf.line_string(line_idx), tab)));
+            lines.push(Line::from(Span::styled("~", theme::tilde())));
+            continue;
         }
+        let line = buf.line_string(line_idx);
+        let line_len = line.chars().count();
+        let deco = text::Decorations {
+            highlights: line_highlights(highlights, line_idx),
+            underlines: diagnostics::underlines(&diags, line_idx, line_len),
+            selection: text::selection_range(selection, linewise, line_idx, line_len),
+            eol: diagnostics::eol_message(&diags, line_idx),
+        };
+        let mut spans = gutter(editor, &diags, line_idx);
+        spans.extend(text::render_line(&line, tab, hscroll, text_w, &deco));
         lines.push(Line::from(spans));
     }
     frame.render_widget(Paragraph::new(lines), area);
 
-    if editor.mode != Mode::Command {
-        let line = buf.line_string(editor.cursor.line);
-        let vcol = visual_col(&line, editor.cursor.col, tab);
-        let y = editor.cursor.line.saturating_sub(editor.scroll) as u16;
-        frame.set_cursor_position((area.x + gutter + vcol as u16, area.y + y));
-    }
-}
-
-fn draw_status(frame: &mut Frame, area: Rect, editor: &Editor) {
-    let mode_style = match editor.mode {
-        Mode::Normal => Style::default().bg(Color::Blue),
-        Mode::Insert => Style::default().bg(Color::Green),
-        Mode::Visual => Style::default().bg(Color::Magenta),
-        Mode::Command => Style::default().bg(Color::Yellow),
-    }
-    .fg(Color::Black)
-    .add_modifier(Modifier::BOLD);
-
-    let name = editor
-        .buffer
-        .path()
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().into_owned());
-    let name = name.unwrap_or_else(|| "[scratch]".into());
-    let dirty = if editor.buffer.is_dirty() { " [+]" } else { "" };
-    let pos = format!(" {}:{} ", editor.cursor.line + 1, editor.cursor.col + 1);
-
-    let bar = Style::default().bg(Color::Rgb(40, 40, 50)).fg(Color::White);
-    let left = vec![
-        Span::styled(format!(" {} ", editor.mode.label()), mode_style),
-        Span::styled(format!(" {name}{dirty}"), bar),
-    ];
-    // TODO(ui agent): separate compiler / clippy counts + "running" indicator.
-    let used: usize = left.iter().map(|s| s.width()).sum::<usize>() + pos.len();
-    let pad = (area.width as usize).saturating_sub(used);
-    let mut spans = left;
-    spans.push(Span::styled(" ".repeat(pad), bar));
-    spans.push(Span::styled(pos, bar));
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
-}
-
-fn draw_bottom(frame: &mut Frame, area: Rect, editor: &Editor) {
     if editor.mode == Mode::Command {
-        let text = format!(":{}", editor.command_line);
-        let x = area.x + text.chars().count() as u16;
-        frame.render_widget(Paragraph::new(text), area);
-        frame.set_cursor_position((x, area.y));
-    } else if let Some(msg) = &editor.message {
-        let style = match msg.kind {
-            MessageKind::Info => Style::default(),
-            MessageKind::Error => Style::default().fg(Color::Red),
-        };
-        frame.render_widget(Paragraph::new(Span::styled(msg.text.as_str(), style)), area);
+        return;
+    }
+    let row = editor.cursor.line.checked_sub(editor.scroll);
+    if let Some(row) = row.filter(|&r| r < area.height as usize) {
+        let vcol = text::visual_col(&cursor_line, editor.cursor.col, tab) - hscroll;
+        let x = (area.x + gutter_w + vcol as u16).min(area.right().saturating_sub(1));
+        frame.set_cursor_position((x, area.y + row as u16));
     }
 }
 
-fn expand_tabs(s: &str, tab: usize) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut col = 0;
-    for c in s.chars() {
-        if c == '\t' {
-            let n = tab - col % tab;
-            out.extend(std::iter::repeat_n(' ', n));
-            col += n;
-        } else {
-            out.push(c);
-            col += 1;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Modifier;
+    use rim_core::{Buffer, Config, DiagnosticSource, HighlightKind, Severity};
+
+    fn editor(text: &str) -> Editor {
+        Editor::new(Buffer::from_text(text), Config::default())
+    }
+
+    /// Editor whose buffer has a path, so diagnostics attach to it.
+    fn editor_with_path(text: &str, name: &str) -> Editor {
+        let dir = std::env::temp_dir().join(format!("rim-term-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        Editor::new(Buffer::open(&path).unwrap(), Config::default())
+    }
+
+    fn diag(
+        e: &Editor,
+        line: usize,
+        cols: (usize, usize),
+        severity: Severity,
+        source: DiagnosticSource,
+        message: &str,
+    ) -> Diagnostic {
+        Diagnostic {
+            path: e.buffer.path().unwrap().to_path_buf(),
+            start: Position::new(line, cols.0),
+            end: Position::new(line, cols.1),
+            severity,
+            source,
+            code: None,
+            message: message.into(),
         }
     }
-    out
-}
 
-/// Screen column of char index `col` in `line`, accounting for tabs.
-fn visual_col(line: &str, col: usize, tab: usize) -> usize {
-    line.chars()
-        .take(col)
-        .fold(0, |v, c| if c == '\t' { v + tab - v % tab } else { v + 1 })
+    fn render(e: &Editor, hl: &[HighlightSpan], w: u16, h: u16) -> Terminal<TestBackend> {
+        render_sel(e, hl, w, h, None, false)
+    }
+
+    fn render_sel(
+        e: &Editor,
+        hl: &[HighlightSpan],
+        w: u16,
+        h: u16,
+        sel: Option<(Position, Position)>,
+        linewise: bool,
+    ) -> Terminal<TestBackend> {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| draw_with_selection(f, e, hl, sel, linewise))
+            .unwrap();
+        t
+    }
+
+    fn row(t: &Terminal<TestBackend>, y: u16) -> String {
+        let buf = t.backend().buffer();
+        (0..buf.area.width)
+            .map(|x| buf[(x, y)].symbol())
+            .collect::<String>()
+    }
+
+    #[test]
+    fn basic_layout() {
+        let e = editor("fn main() {}\n");
+        let mut t = render(&e, &[], 30, 5);
+        assert_eq!(row(&t, 0), "   1 fn main() {}             ");
+        assert!(row(&t, 1).starts_with("   2 "));
+        assert!(row(&t, 2).starts_with('~'));
+        assert!(row(&t, 3).starts_with(" NORMAL  [scratch]"));
+        assert!(row(&t, 3).trim_end().ends_with("1:1   50%"));
+        assert_eq!(t.get_cursor_position().unwrap(), (5, 0).into());
+    }
+
+    #[test]
+    fn highlight_colors_applied() {
+        let e = editor("fn main");
+        let hl = [HighlightSpan {
+            line: 0,
+            start_col: 0,
+            end_col: 2,
+            kind: HighlightKind::Keyword,
+        }];
+        let t = render(&e, &hl, 20, 3);
+        let buf = t.backend().buffer();
+        let kw = theme::highlight(HighlightKind::Keyword).fg;
+        assert_eq!(Some(buf[(5, 0)].fg), kw);
+        assert_eq!(Some(buf[(6, 0)].fg), kw);
+        assert_ne!(Some(buf[(8, 0)].fg), kw);
+    }
+
+    #[test]
+    fn cursor_after_tab_and_wide_chars() {
+        let mut e = editor("\t日本x");
+        e.cursor.col = 3;
+        let mut t = render(&e, &[], 20, 3);
+        // gutter 6 + tab 4 + two wide chars 4.
+        assert_eq!(t.get_cursor_position().unwrap(), (13, 0).into());
+        assert_eq!(row(&t, 0).trim_end(), "   1     日 本 x");
+    }
+
+    #[test]
+    fn horizontal_scroll() {
+        let mut e = editor("abcdefghijklmnopqrstuvwxyz\nshort");
+        e.cursor.col = 20;
+        let mut t = render(&e, &[], 16, 4);
+        // 10 text columns; cursor (u, vcol 20) lands in the last one.
+        assert_eq!(row(&t, 0), "   1 klmnopqrstu");
+        assert_eq!(row(&t, 1), "   2            ");
+        assert_eq!(t.get_cursor_position().unwrap(), (15, 0).into());
+    }
+
+    #[test]
+    fn diagnostics_signs_underlines_and_eol() {
+        let mut e = editor_with_path("let a = 1;\nlet b = 2;\nlet c = 3;\n", "diag.rs");
+        e.diagnostics = vec![
+            diag(
+                &e,
+                0,
+                (4, 5),
+                Severity::Error,
+                DiagnosticSource::Compiler,
+                "bad a",
+            ),
+            diag(
+                &e,
+                1,
+                (4, 5),
+                Severity::Warning,
+                DiagnosticSource::Clippy,
+                "lint b",
+            ),
+            diag(
+                &e,
+                1,
+                (4, 5),
+                Severity::Warning,
+                DiagnosticSource::Compiler,
+                "warn b",
+            ),
+            diag(
+                &e,
+                2,
+                (4, 5),
+                Severity::Warning,
+                DiagnosticSource::Clippy,
+                "lint c",
+            ),
+        ];
+        let t = render(&e, &[], 60, 6);
+        assert_eq!(row(&t, 0).trim_end(), "E  1 let a = 1;  rustc: bad a");
+        assert_eq!(row(&t, 1).trim_end(), "W  2 let b = 2;  rustc: warn b");
+        assert_eq!(row(&t, 2).trim_end(), "C  3 let c = 3;  clippy: lint c");
+
+        let buf = t.backend().buffer();
+        assert_eq!(buf[(0, 0)].fg, theme::ERROR);
+        assert_eq!(buf[(0, 2)].fg, theme::CLIPPY);
+        let a = &buf[(9, 0)];
+        assert!(a.modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(a.underline_color, theme::ERROR);
+        assert!(!buf[(10, 0)].modifier.contains(Modifier::UNDERLINED));
+        // Compiler underline wins over clippy at the same severity.
+        assert_eq!(buf[(9, 1)].underline_color, theme::WARNING);
+        assert_eq!(buf[(9, 2)].underline_color, theme::CLIPPY);
+        assert!(buf[(17, 2)].modifier.contains(Modifier::DIM));
+
+        let status = row(&t, 4);
+        assert!(status.contains("rustc ✖1 ⚠1 │ clippy ⚠2"), "{status}");
+    }
+
+    #[test]
+    fn running_checks_show_spinner() {
+        let mut e = editor("x");
+        e.checks_running = vec![DiagnosticSource::Clippy];
+        let mut t = Terminal::new(TestBackend::new(40, 3)).unwrap();
+        t.draw(|f| status::draw_status(f, f.area(), &e, '…'))
+            .unwrap();
+        let status = row(&t, 0);
+        assert!(status.contains("   clippy …"), "{status}");
+        assert!(!status.contains("rustc"), "{status}");
+    }
+
+    #[test]
+    fn selection_drawn() {
+        let e = editor("abcd\nefgh\nijkl");
+        let sel = Some((Position::new(0, 2), Position::new(1, 1)));
+        let t = render_sel(&e, &[], 20, 5, sel, false);
+        let buf = t.backend().buffer();
+        let bg = theme::selection().bg.unwrap();
+        let selected = |x: u16, y: u16| buf[(x, y)].bg == bg;
+        // Line 0: "cd" plus the line break cell.
+        assert!(!selected(6, 0));
+        assert!(selected(7, 0) && selected(8, 0) && selected(9, 0));
+        assert!(!selected(10, 0));
+        // Line 1: "ef".
+        assert!(selected(5, 1) && selected(6, 1) && !selected(7, 1));
+        assert!(!selected(5, 2));
+
+        let t = render_sel(&e, &[], 20, 5, sel, true);
+        let buf = t.backend().buffer();
+        let selected = |x: u16, y: u16| buf[(x, y)].bg == bg;
+        assert!((5..9).all(|x| selected(x, 0) && selected(x, 1)));
+        assert!(!selected(9, 0) && !selected(5, 2));
+    }
+
+    #[test]
+    fn long_message_truncated() {
+        let mut e = editor("x");
+        e.error("this is a very long error message that will not fit");
+        let t = render(&e, &[], 20, 4);
+        assert_eq!(row(&t, 3), "this is a very long…");
+    }
+
+    #[test]
+    fn long_command_line_scrolls() {
+        let mut e = editor("x");
+        e.mode = Mode::Command;
+        e.command_line = "abcdefghijklmnopqrstuvwxyz".into();
+        let mut t = render(&e, &[], 10, 4);
+        assert_eq!(row(&t, 3), "rstuvwxyz ");
+        assert_eq!(t.get_cursor_position().unwrap(), (9, 3).into());
+    }
+
+    #[test]
+    fn line_numbers_off_keeps_sign_column() {
+        let mut e = editor("ab");
+        e.config.editor.line_numbers = false;
+        let mut t = render(&e, &[], 10, 3);
+        assert_eq!(row(&t, 0), "  ab      ");
+        assert_eq!(t.get_cursor_position().unwrap(), (2, 0).into());
+    }
 }
