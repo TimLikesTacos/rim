@@ -166,9 +166,12 @@ impl App {
             .count();
         self.editor.diagnostics.retain(|d| d.source != source);
         self.editor.diagnostics.extend(r.diagnostics);
+        let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
         let summary = match (errors, warnings) {
             (0, 0) => format!("{name}: clean"),
-            (e, w) => format!("{name}: {e} error(s), {w} warning(s)"),
+            (0, w) => format!("{name}: {}", plural(w, "warning")),
+            (e, 0) => format!("{name}: {}", plural(e, "error")),
+            (e, w) => format!("{name}: {}, {}", plural(e, "error"), plural(w, "warning")),
         };
         if errors > 0 {
             self.editor.error(summary)

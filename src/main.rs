@@ -19,9 +19,14 @@ fn main() -> Result<()> {
         Some(p) => Buffer::open(p).with_context(|| format!("opening {}", p.display()))?,
         None => Buffer::empty(),
     };
-    let project_root =
-        rim_rust::find_project_root(path.as_deref().and_then(|p| p.parent()).unwrap_or(&cwd))
-            .or_else(|| rim_rust::find_project_root(&cwd));
+    // Resolve against cwd first: a relative `src/lib.rs` would otherwise walk
+    // up to an empty path and cargo would fail to spawn.
+    let file_dir = path
+        .as_deref()
+        .and_then(|p| cwd.join(p).parent().map(PathBuf::from));
+    let project_root = file_dir
+        .and_then(|d| rim_rust::find_project_root(&d))
+        .or_else(|| rim_rust::find_project_root(&cwd));
 
     let mut editor = Editor::new(buffer, config);
     if let Some(e) = config_err {
