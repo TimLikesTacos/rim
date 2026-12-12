@@ -1,0 +1,8 @@
+# Fixture for rim-rust's cargo check / clippy tests. Its own [workspace]
+# table keeps it out of rim's workspace.
+[package]
+name = "sample"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
