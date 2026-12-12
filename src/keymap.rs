@@ -2,6 +2,9 @@
 //!
 //! Normal mode grammar: `[count] [operator] motion`, plus single-key commands.
 //! e.g. `3j`, `dw`, `2dd`, `c$`, `5G`, `gg`, `]d`.
+//!
+//! File tree: Ctrl-b opens/focuses/closes it, Ctrl-l / Esc go back to the
+//! text (Ctrl-h is avoided: terminals send it as Backspace). In the tree: j/k move, l/Enter open, h collapse, r refresh, q close.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use rim_core::{Action, Mode, Motion};
@@ -32,6 +35,7 @@ impl Keymap {
             Mode::Normal => self.normal(key, false),
             Mode::Visual | Mode::VisualLine => self.normal(key, true),
             Mode::Insert => insert(key),
+            Mode::Tree => self.tree(key),
             Mode::Command => prompt(key, command_line, |line| Outcome::Submit(line.to_string())),
             Mode::Search => prompt(key, command_line, |line| {
                 Outcome::Actions(vec![
@@ -76,6 +80,8 @@ impl Keymap {
             self.reset();
             return match c {
                 'r' if !visual => one(Redo),
+                'b' => one(ToggleTree),
+                '^' | '6' => one(AlternateFile),
                 'd' => one(Move(Motion::PageDown)),
                 'u' => one(Move(Motion::PageUp)),
                 _ => Outcome::None,
@@ -182,6 +188,37 @@ impl Keymap {
         } else {
             Outcome::Actions(acts)
         }
+    }
+
+    fn tree(&mut self, key: KeyEvent) -> Outcome {
+        use Action::*;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let prefix = self.prefix.take();
+        let action = match key.code {
+            KeyCode::Char('b') if ctrl => ToggleTree,
+            KeyCode::Char('l') if ctrl => SetMode(Mode::Normal),
+            KeyCode::Char('d') if ctrl => TreeMove(10),
+            KeyCode::Char('u') if ctrl => TreeMove(-10),
+            _ if ctrl => return Outcome::None,
+            KeyCode::Esc => SetMode(Mode::Normal),
+            KeyCode::Char('j') | KeyCode::Down => TreeMove(1),
+            KeyCode::Char('k') | KeyCode::Up => TreeMove(-1),
+            KeyCode::PageDown => TreeMove(10),
+            KeyCode::PageUp => TreeMove(-10),
+            KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => TreeOpen,
+            KeyCode::Char('h') | KeyCode::Left => TreeCollapse,
+            KeyCode::Char('G') => TreeLast,
+            KeyCode::Char('g') if prefix == Some('g') => TreeFirst,
+            KeyCode::Char('g') => {
+                self.prefix = Some('g');
+                return Outcome::None;
+            }
+            KeyCode::Char('r') => TreeRefresh,
+            KeyCode::Char('q') => ToggleTree,
+            KeyCode::Char(':') => SetMode(Mode::Command),
+            _ => return Outcome::None,
+        };
+        one(action)
     }
 
     fn visual_command(&mut self, c: char) -> Outcome {
@@ -351,6 +388,21 @@ mod tests {
             vec![Repeat(3, Box::new(Move(Motion::Down)))]
         );
         assert_eq!(keys(Mode::Visual, "V"), vec![SetMode(Mode::VisualLine)]);
+    }
+
+    #[test]
+    fn tree_keys() {
+        assert_eq!(keys(Mode::Tree, "j"), vec![TreeMove(1)]);
+        assert_eq!(keys(Mode::Tree, "gg"), vec![TreeFirst]);
+        assert_eq!(keys(Mode::Tree, "l"), vec![TreeOpen]);
+        assert_eq!(keys(Mode::Tree, "h"), vec![TreeCollapse]);
+        assert_eq!(keys(Mode::Tree, "q"), vec![ToggleTree]);
+        let mut km = Keymap::default();
+        let ctrl_b = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        let Outcome::Actions(a) = km.handle(Mode::Normal, ctrl_b, "") else {
+            panic!()
+        };
+        assert_eq!(a, vec![ToggleTree]);
     }
 
     #[test]

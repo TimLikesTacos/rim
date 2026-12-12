@@ -11,6 +11,8 @@ pub enum Mode {
     VisualLine,
     /// Typing a search pattern after `/`.
     Search,
+    /// Keyboard focus is in the file tree sidebar.
+    Tree,
 }
 
 impl Mode {
@@ -22,6 +24,7 @@ impl Mode {
             Mode::Command => "COMMAND",
             Mode::VisualLine => "V-LINE",
             Mode::Search => "SEARCH",
+            Mode::Tree => "TREE",
         }
     }
 

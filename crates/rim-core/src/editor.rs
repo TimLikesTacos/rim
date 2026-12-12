@@ -5,6 +5,7 @@ use crate::buffer::{Buffer, Position};
 use crate::config::Config;
 use crate::diagnostic::{Diagnostic, DiagnosticSource, Severity};
 use crate::mode::Mode;
+use crate::tree::FileTree;
 
 /// One indent level. Rust-only editor, so this is hardcoded (rustfmt default).
 const INDENT: &str = "    ";
@@ -57,7 +58,34 @@ enum Op {
     Yank,
 }
 
-/// All editor state. Single buffer for now; splits/tabs come later.
+/// Per-file state for an open file that isn't the active one. The active
+/// file's state lives directly on `Editor` (buffer, cursor, ...) and is swapped
+/// with one of these when switching files.
+#[derive(Debug)]
+struct Document {
+    buffer: Buffer,
+    cursor: Position,
+    desired_col: usize,
+    scroll: usize,
+    undo_stack: Vec<Snapshot>,
+    redo_stack: Vec<Snapshot>,
+}
+
+impl Document {
+    fn new(buffer: Buffer) -> Self {
+        Self {
+            buffer,
+            cursor: Position::default(),
+            desired_col: 0,
+            scroll: 0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+}
+
+/// All editor state. One visible file at a time; other open files are kept
+/// in the background with their cursor and undo history.
 #[derive(Debug)]
 pub struct Editor {
     pub buffer: Buffer,
@@ -88,6 +116,10 @@ pub struct Editor {
     /// State before the current not-yet-committed undo step (an insert session).
     pending_undo: Option<Snapshot>,
     should_quit: bool,
+    /// Other open files, least recently used first.
+    hidden: Vec<Document>,
+    /// The file tree sidebar.
+    pub tree: FileTree,
 }
 
 impl Editor {
@@ -111,6 +143,8 @@ impl Editor {
             redo_stack: Vec::new(),
             pending_undo: None,
             should_quit: false,
+            hidden: Vec::new(),
+            tree: FileTree::default(),
         }
     }
 
@@ -268,12 +302,50 @@ impl Editor {
             Action::Save => self.save(None),
             Action::SaveAs(p) => self.save(Some(p)),
             Action::Quit { force } => {
-                if !force && self.buffer.is_dirty() {
+                if force {
+                    self.should_quit = true;
+                } else if self.buffer.is_dirty() {
                     self.error("unsaved changes (use :q! to discard, :wq to save)");
+                } else if let Some(d) = self.hidden.iter().find(|d| d.buffer.is_dirty()) {
+                    let name = display_name(d.buffer.path());
+                    self.error(format!(
+                        "unsaved changes in {name} (use :wa to save all, :q! to discard)"
+                    ));
                 } else {
                     self.should_quit = true;
                 }
             }
+            Action::SaveAll => self.save_all(),
+            Action::OpenFile(p) => self.open_file(&p),
+            Action::AlternateFile => match self.hidden.pop() {
+                Some(doc) => self.switch_to(doc),
+                None => self.error("no other open file"),
+            },
+
+            // One key for everything: closed -> open + focus, open but
+            // unfocused -> focus, focused -> close.
+            Action::ToggleTree => {
+                if self.tree.visible && self.mode == Mode::Tree {
+                    self.tree.visible = false;
+                    self.set_mode(Mode::Normal);
+                } else {
+                    self.focus_tree();
+                }
+            }
+            Action::FocusTree => self.focus_tree(),
+            Action::TreeMove(n) => self.tree.move_by(n),
+            Action::TreeFirst => self.tree.select_first(),
+            Action::TreeLast => self.tree.select_last(),
+            Action::TreeCollapse => self.tree.collapse_or_parent(),
+            Action::TreeRefresh => self.tree.refresh(),
+            Action::TreeOpen => match self.tree.selected_entry().cloned() {
+                Some(e) if e.is_dir => self.tree.toggle(self.tree.selected),
+                Some(e) => {
+                    self.open_file(&e.path);
+                    self.set_mode(Mode::Normal);
+                }
+                None => {}
+            },
         }
     }
 
@@ -314,6 +386,97 @@ impl Editor {
         self.mode = mode;
         self.clamp_cursor();
         self.desired_col = self.cursor.col;
+    }
+
+    // --------------------------------------------------------------- files
+
+    /// Paths of all open files, active one first.
+    pub fn open_paths(&self) -> impl Iterator<Item = &std::path::Path> {
+        std::iter::once(&self.buffer)
+            .chain(self.hidden.iter().map(|d| &d.buffer))
+            .filter_map(Buffer::path)
+    }
+
+    /// True if any open file has unsaved changes.
+    pub fn any_dirty(&self) -> bool {
+        self.buffer.is_dirty() || self.hidden.iter().any(|d| d.buffer.is_dirty())
+    }
+
+    fn open_file(&mut self, path: &std::path::Path) {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        if self.buffer.path() == Some(path.as_path()) {
+            return;
+        }
+        if let Some(i) = self
+            .hidden
+            .iter()
+            .position(|d| d.buffer.path() == Some(path.as_path()))
+        {
+            let doc = self.hidden.remove(i);
+            self.switch_to(doc);
+            return;
+        }
+        if path.is_dir() {
+            self.error(format!("{} is a directory", path.display()));
+            return;
+        }
+        match Buffer::open(&path) {
+            Ok(b) => self.switch_to(Document::new(b)),
+            Err(e) => self.error(format!("can't open {}: {e}", path.display())),
+        }
+    }
+
+    /// Make `doc` the active file; the current one goes to the background
+    /// (unless it's an untouched scratch buffer, which is just dropped).
+    fn switch_to(&mut self, mut doc: Document) {
+        self.commit_pending_undo();
+        if self.mode != Mode::Tree {
+            self.set_mode(Mode::Normal);
+        }
+        std::mem::swap(&mut self.buffer, &mut doc.buffer);
+        std::mem::swap(&mut self.cursor, &mut doc.cursor);
+        std::mem::swap(&mut self.desired_col, &mut doc.desired_col);
+        std::mem::swap(&mut self.scroll, &mut doc.scroll);
+        std::mem::swap(&mut self.undo_stack, &mut doc.undo_stack);
+        std::mem::swap(&mut self.redo_stack, &mut doc.redo_stack);
+        let scratch = doc.buffer.path().is_none() && !doc.buffer.is_dirty();
+        if !scratch {
+            self.hidden.push(doc);
+        }
+        self.clamp_cursor();
+        let lines = self.buffer.line_count();
+        let dirty = if self.buffer.is_dirty() { " [+]" } else { "" };
+        self.info(format!(
+            "\"{}\"{dirty} {lines} lines",
+            display_name(self.buffer.path())
+        ));
+    }
+
+    fn save_all(&mut self) {
+        let mut failed = Vec::new();
+        let mut saved = 0;
+        let docs =
+            std::iter::once(&mut self.buffer).chain(self.hidden.iter_mut().map(|d| &mut d.buffer));
+        for b in docs.filter(|b| b.is_dirty()) {
+            match b.save() {
+                Ok(()) => saved += 1,
+                Err(e) => failed.push(format!("{}: {e}", display_name(b.path()))),
+            }
+        }
+        if failed.is_empty() {
+            self.info(format!("{saved} file(s) written"));
+        } else {
+            self.error(format!("save failed: {}", failed.join(", ")));
+        }
+    }
+
+    fn focus_tree(&mut self) {
+        self.tree.visible = true;
+        self.tree.ensure_loaded();
+        if let Some(p) = self.buffer.path().map(std::path::Path::to_path_buf) {
+            self.tree.reveal(&p);
+        }
+        self.set_mode(Mode::Tree);
     }
 
     fn save(&mut self, path: Option<std::path::PathBuf>) {
@@ -858,6 +1021,7 @@ impl Editor {
 
     /// Keep the cursor inside the visible window.
     pub fn scroll_to_cursor(&mut self) {
+        self.tree.scroll_to_selected(self.view_height);
         let h = self.view_height.max(1);
         if self.cursor.line < self.scroll {
             self.scroll = self.cursor.line;
@@ -867,13 +1031,32 @@ impl Editor {
     }
 }
 
-/// Undo/redo (possibly repeated) manage history themselves.
+/// Actions that must not record an undo step themselves: undo/redo, and
+/// anything that may switch the active file (a snapshot taken before the
+/// switch belongs to a different buffer).
 fn is_history(action: &Action) -> bool {
     match action {
-        Action::Undo | Action::Redo => true,
+        Action::Undo
+        | Action::Redo
+        | Action::OpenFile(_)
+        | Action::AlternateFile
+        | Action::SaveAll
+        | Action::ToggleTree
+        | Action::FocusTree
+        | Action::TreeMove(_)
+        | Action::TreeFirst
+        | Action::TreeLast
+        | Action::TreeOpen
+        | Action::TreeCollapse
+        | Action::TreeRefresh => true,
         Action::Repeat(_, inner) => is_history(inner),
         _ => false,
     }
+}
+
+fn display_name(path: Option<&std::path::Path>) -> String {
+    path.and_then(|p| p.file_name())
+        .map_or_else(|| "[scratch]".into(), |n| n.to_string_lossy().into_owned())
 }
 
 fn ordered<T: Ord>(a: T, b: T) -> (T, T) {

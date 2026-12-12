@@ -11,6 +11,8 @@ rim-core = { path = "crates/rim-core" }
 rim-term = { path = "crates/rim-term" }
 rim-rust = { path = "crates/rim-rust" }
 anyhow = "1"
+# 0.4.24+ uses let-chains (Rust 1.88) without declaring it; keep <0.4.24 while on 1.87.
+ignore = ">=0.4.23, <0.4.24"
 ratatui = "0.29"
 ropey = "1.6"
 serde = { version = "1", features = ["derive"] }

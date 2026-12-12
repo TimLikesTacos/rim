@@ -575,3 +575,105 @@ fn trailing_newline_cursor_and_edits() {
     e.apply(Action::Delete(Motion::FileEnd));
     assert_eq!(text(&e), "a");
 }
+
+// ------------------------------------------------------- multiple files
+
+fn temp_files(names: &[(&str, &str)]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "rim-multi-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (n, body) in names {
+        std::fs::write(dir.join(n), body).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn switching_files_keeps_cursor_and_undo() {
+    let dir = temp_files(&[("a.rs", "aaa\nbbb\n"), ("b.rs", "xxx\n")]);
+    let mut e = Editor::new(Buffer::open(&dir.join("a.rs")).unwrap(), Config::default());
+    e.apply(Action::Move(Motion::Down));
+    e.apply(Action::DeleteLine);
+    assert_eq!(text(&e), "aaa");
+
+    e.apply(Action::OpenFile(dir.join("b.rs")));
+    assert_eq!(text(&e), "xxx");
+    assert_eq!(e.cursor, Position::new(0, 0));
+    e.apply(Action::Undo); // nothing to undo in b.rs
+    assert_eq!(text(&e), "xxx");
+
+    e.apply(Action::AlternateFile);
+    assert_eq!(text(&e), "aaa");
+    e.apply(Action::Undo);
+    assert_eq!(text(&e), "aaa\nbbb");
+    assert_eq!(e.open_paths().count(), 2);
+
+    // Re-opening an already open file switches to it instead of re-reading.
+    e.apply(Action::OpenFile(dir.join("b.rs")));
+    e.apply(Action::OpenFile(dir.join("a.rs")));
+    assert_eq!(text(&e), "aaa\nbbb");
+    assert_eq!(e.open_paths().count(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn quit_and_save_all_cover_background_files() {
+    let dir = temp_files(&[("a.rs", "aaa\n"), ("b.rs", "bbb\n")]);
+    let mut e = Editor::new(Buffer::open(&dir.join("a.rs")).unwrap(), Config::default());
+    e.apply(Action::DeleteForward);
+    e.apply(Action::OpenFile(dir.join("b.rs")));
+    e.apply(Action::Quit { force: false });
+    assert!(!e.should_quit());
+    assert!(e.message.as_ref().unwrap().text.contains("a.rs"));
+
+    e.apply(Action::SaveAll);
+    assert!(!e.any_dirty());
+    assert_eq!(std::fs::read_to_string(dir.join("a.rs")).unwrap(), "aa\n");
+    e.apply(Action::Quit { force: false });
+    assert!(e.should_quit());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn scratch_buffer_is_dropped_when_opening_a_file() {
+    let dir = temp_files(&[("a.rs", "aaa\n")]);
+    let mut e = ed("");
+    e.apply(Action::OpenFile(dir.join("a.rs")));
+    e.apply(Action::AlternateFile);
+    assert!(
+        e.message
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("no other open file")
+    );
+    assert_eq!(text(&e), "aaa");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn tree_open_file_focuses_editor() {
+    let dir = temp_files(&[("a.rs", "aaa\n"), ("b.rs", "bbb\n")]);
+    let mut e = Editor::new(Buffer::open(&dir.join("a.rs")).unwrap(), Config::default());
+    e.tree = FileTree::new(dir.clone());
+    e.apply(Action::ToggleTree);
+    assert_eq!(e.mode, Mode::Tree);
+    assert!(e.tree.visible);
+    assert_eq!(e.tree.selected_entry().unwrap().name(), "a.rs"); // revealed
+    e.apply(Action::TreeMove(1));
+    e.apply(Action::TreeOpen);
+    assert_eq!(text(&e), "bbb");
+    assert_eq!(e.mode, Mode::Normal);
+    assert!(e.tree.visible);
+    e.apply(Action::ToggleTree); // open but unfocused -> focus
+    assert_eq!(e.mode, Mode::Tree);
+    assert_eq!(e.tree.selected_entry().unwrap().name(), "b.rs");
+    e.apply(Action::ToggleTree); // focused -> close
+    assert!(!e.tree.visible);
+    assert_eq!(e.mode, Mode::Normal);
+    std::fs::remove_dir_all(dir).unwrap();
+}

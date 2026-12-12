@@ -9,6 +9,7 @@ pub mod diagnostic;
 pub mod editor;
 pub mod highlight;
 pub mod mode;
+pub mod tree;
 
 pub use action::{Action, Motion};
 pub use buffer::{Buffer, Position};
@@ -17,3 +18,4 @@ pub use diagnostic::{Diagnostic, DiagnosticSource, Severity};
 pub use editor::{Editor, Message, MessageKind, Register};
 pub use highlight::{HighlightKind, HighlightSpan};
 pub use mode::Mode;
+pub use tree::{FileTree, TreeEntry};

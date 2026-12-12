@@ -106,4 +106,25 @@ pub enum Action {
     Quit {
         force: bool,
     },
+    /// Save every modified open file (`:wa`).
+    SaveAll,
+    /// Open a file, or switch to it if it's already open (`:e path`).
+    OpenFile(std::path::PathBuf),
+    /// Switch to the previously active file (Ctrl-^).
+    AlternateFile,
+
+    // --- file tree sidebar ---
+    /// Closed: open and focus. Open: focus. Focused: close.
+    ToggleTree,
+    /// Show the tree (if hidden) and focus it.
+    FocusTree,
+    TreeMove(isize),
+    TreeFirst,
+    TreeLast,
+    /// Open the selected file, or expand/collapse the selected directory.
+    TreeOpen,
+    /// Collapse the selected directory, or jump to its parent.
+    TreeCollapse,
+    /// Re-read the directory from disk.
+    TreeRefresh,
 }

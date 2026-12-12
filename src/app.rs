@@ -18,8 +18,10 @@ pub struct App {
     keymap: Keymap,
     highlighter: Highlighter,
     highlights: Vec<HighlightSpan>,
-    /// Buffer version the highlights were computed for.
+    /// Buffer version the highlights were computed for (unique across files).
     highlight_version: Option<u64>,
+    /// File the highlighter's incremental parse tree belongs to.
+    highlight_path: Option<PathBuf>,
     project_root: Option<PathBuf>,
     check_tx: Sender<CheckResult>,
     check_rx: Receiver<CheckResult>,
@@ -34,6 +36,7 @@ impl App {
             highlighter: Highlighter::new(),
             highlights: Vec::new(),
             highlight_version: None,
+            highlight_path: None,
             project_root,
             check_tx,
             check_rx,
@@ -74,11 +77,26 @@ impl App {
     }
 
     fn refresh_highlights(&mut self) {
-        let v = self.editor.buffer.version();
-        if self.highlight_version != Some(v) {
-            self.highlights = self.highlighter.highlight(self.editor.buffer.text());
-            self.highlight_version = Some(v);
+        let buffer = &self.editor.buffer;
+        let v = buffer.version();
+        if self.highlight_version == Some(v) {
+            return;
         }
+        self.highlight_version = Some(v);
+        // Switched files: the incremental parse tree is for the old one.
+        if self.highlight_path.as_deref() != buffer.path() {
+            self.highlighter = Highlighter::new();
+            self.highlight_path = buffer.path().map(PathBuf::from);
+        }
+        // Rust only: Cargo.toml, README.md etc. are shown plain.
+        let is_rust = buffer
+            .path()
+            .is_none_or(|p| p.extension().is_some_and(|e| e == "rs"));
+        self.highlights = if is_rust {
+            self.highlighter.highlight(buffer.text())
+        } else {
+            Vec::new()
+        };
     }
 
     fn on_outcome(&mut self, outcome: Outcome) {
@@ -109,12 +127,9 @@ impl App {
     fn run_command(&mut self, cmd: Command) {
         match cmd {
             Command::Edit(action) => {
-                let is_save = matches!(action, Action::Save | Action::SaveAs(_));
+                let is_save = matches!(action, Action::Save | Action::SaveAs(_) | Action::SaveAll);
                 self.editor.apply(action);
-                if is_save
-                    && !self.editor.buffer.is_dirty()
-                    && self.editor.config.rust.check_on_save
-                {
+                if is_save && !self.editor.any_dirty() && self.editor.config.rust.check_on_save {
                     self.start_check(CheckKind::Check);
                     if self.editor.config.rust.clippy.enabled {
                         self.start_check(CheckKind::Clippy);

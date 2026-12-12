@@ -4,6 +4,7 @@ mod diagnostics;
 mod status;
 mod text;
 pub mod theme;
+mod tree;
 
 use ratatui::DefaultTerminal;
 use ratatui::Frame;
@@ -64,6 +65,17 @@ pub fn draw_with_selection(
     ])
     .areas(frame.area());
 
+    let text_area = if editor.tree.visible {
+        let [tree_area, rest] = Layout::horizontal([
+            Constraint::Length(tree::width(text_area.width)),
+            Constraint::Min(1),
+        ])
+        .areas(text_area);
+        tree::draw(frame, tree_area, editor);
+        rest
+    } else {
+        text_area
+    };
     draw_text(frame, text_area, editor, highlights, selection, linewise);
     status::draw_status(frame, status_area, editor, status::spinner_now());
     status::draw_bottom(frame, cmd_area, editor);
@@ -151,7 +163,8 @@ fn draw_text(
     }
     frame.render_widget(Paragraph::new(lines), area);
 
-    if editor.mode.is_prompt() {
+    // No text cursor while typing in the bottom line or browsing the tree.
+    if editor.mode.is_prompt() || editor.mode == Mode::Tree {
         return;
     }
     let row = editor.cursor.line.checked_sub(editor.scroll);
@@ -400,5 +413,37 @@ mod tests {
         let mut t = render(&e, &[], 10, 3);
         assert_eq!(row(&t, 0), "  ab      ");
         assert_eq!(t.get_cursor_position().unwrap(), (2, 0).into());
+    }
+
+    #[test]
+    fn tree_sidebar() {
+        use rim_core::{FileTree, TreeEntry};
+        let mut e = editor("fn main() {}");
+        let entry = |p: &str, depth, is_dir, expanded| TreeEntry {
+            path: format!("/p/{p}").into(),
+            depth,
+            is_dir,
+            expanded,
+        };
+        e.tree = FileTree::new("/p".into());
+        e.tree.entries = vec![
+            entry("src", 0, true, true),
+            entry("src/main.rs", 1, false, false),
+            entry("Cargo.toml", 0, false, false),
+        ];
+        e.tree.visible = true;
+        e.tree.selected = 1;
+        e.mode = Mode::Tree;
+        let t = render(&e, &[], 60, 6);
+        assert!(row(&t, 0).starts_with("▾ src/"), "{}", row(&t, 0));
+        assert!(row(&t, 1).starts_with("    main.rs"));
+        assert!(row(&t, 2).starts_with("  Cargo.toml"));
+        // Sidebar is 20 wide (60 / 3) with a border; text starts after it.
+        assert_eq!(row(&t, 0).chars().nth(19), Some('│'));
+        assert!(
+            row(&t, 0)[row(&t, 0).char_indices().nth(20).unwrap().0..].contains("fn main() {}")
+        );
+        // The selected row is highlighted.
+        assert!(t.backend().buffer()[(1, 1)].bg != ratatui::style::Color::Reset);
     }
 }

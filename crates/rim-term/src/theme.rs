@@ -85,6 +85,37 @@ pub fn selection() -> Style {
     Style::default().bg(SELECTION_BG)
 }
 
+// ------------------------------------------------------------- file tree
+
+pub fn tree_dir() -> Style {
+    Style::default().fg(BLUE)
+}
+
+pub fn tree_file() -> Style {
+    Style::default().fg(FG)
+}
+
+/// The file shown in the editor.
+pub fn tree_current() -> Style {
+    Style::default().fg(GREEN).add_modifier(Modifier::BOLD)
+}
+
+/// Selected row while the tree has focus.
+pub fn tree_selected_focused() -> Style {
+    Style::default()
+        .bg(SELECTION_BG)
+        .add_modifier(Modifier::BOLD)
+}
+
+/// Selected row while the editor has focus.
+pub fn tree_selected_unfocused() -> Style {
+    Style::default().bg(BAR_BG)
+}
+
+pub fn tree_border() -> Style {
+    Style::default().fg(GRAY)
+}
+
 pub fn status_bar() -> Style {
     Style::default().bg(BAR_BG).fg(FG)
 }
@@ -94,6 +125,7 @@ pub fn status_mode(mode: Mode) -> Style {
         Mode::Normal => BLUE,
         Mode::Insert => GREEN,
         Mode::Command | Mode::Search => YELLOW,
+        Mode::Tree => CYAN,
         // Visual and any future visual-like modes.
         _ => MAGENTA,
     };

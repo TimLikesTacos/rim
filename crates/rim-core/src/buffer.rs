@@ -31,7 +31,8 @@ pub struct Buffer {
     eol: &'static str,
     path: Option<PathBuf>,
     dirty: bool,
-    /// Bumped on every edit. Consumers (highlighter, etc.) cache on this.
+    /// Changes on every edit, and is unique across all buffers, so consumers
+    /// (highlighter, undo) can cache on it even when switching files.
     version: u64,
 }
 
@@ -48,7 +49,7 @@ impl Buffer {
             eol,
             path,
             dirty: false,
-            version: 0,
+            version: next_version(),
         }
     }
 
@@ -242,8 +243,14 @@ impl Buffer {
 
     fn touch(&mut self) {
         self.dirty = true;
-        self.version += 1;
+        self.version = next_version();
     }
+}
+
+fn next_version() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// `"\r\n"` if the first line ending is CRLF, else `"\n"`.
