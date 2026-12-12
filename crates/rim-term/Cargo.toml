@@ -6,3 +6,5 @@ edition.workspace = true
 [dependencies]
 rim-core.workspace = true
 ratatui.workspace = true
+# Same version ratatui 0.29 uses, so widths agree with what ratatui draws.
+unicode-width = "0.2.0"
