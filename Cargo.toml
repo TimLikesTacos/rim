@@ -1,0 +1,29 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+rim-core = { path = "crates/rim-core" }
+rim-term = { path = "crates/rim-term" }
+rim-rust = { path = "crates/rim-rust" }
+anyhow = "1"
+ratatui = "0.29"
+ropey = "1.6"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[package]
+name = "rim"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rim-core.workspace = true
+rim-term.workspace = true
+rim-rust.workspace = true
+anyhow.workspace = true
+ratatui.workspace = true

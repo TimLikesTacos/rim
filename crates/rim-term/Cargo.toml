@@ -1,0 +1,8 @@
+[package]
+name = "rim-term"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rim-core.workspace = true
+ratatui.workspace = true

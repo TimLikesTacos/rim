@@ -1,0 +1,31 @@
+# rim
+
+A small, opinionated, terminal code editor for **Rust only**. Modal like vim
+(normal/insert/visual, `:w`, `:q`, `dd`, `gg`...) but without vimscript,
+plugin managers, or a config language. Config is one small TOML file
+(`rim.toml` in the project, else `~/.config/rim/config.toml`) and every key
+has a sane default.
+
+## Principles
+- Opinionated over configurable. Don't add an option when a good default will do.
+- Rust-only. Don't abstract over languages; hardcode Rust when it's simpler.
+- Common-sense names for `:` commands (`:check`, `:clippy`), never `vim_foo::bar`.
+- Errors are loud: a bad config key or unknown command is an error message, never silently ignored.
+
+## Layout (cargo workspace)
+| Crate | Owns |
+|---|---|
+| `crates/rim-core` | Buffer (ropey), cursor/motions, `Editor` state, `Action`, undo, config, shared types (`Diagnostic`, `HighlightSpan`). No terminal, no subprocesses. |
+| `crates/rim-term` | Rendering with ratatui. Reads `&Editor`, never mutates it. |
+| `crates/rim-rust` | tree-sitter highlighting, `cargo check` / `cargo clippy` diagnostics, later rust-analyzer + rustfmt. |
+| `src/` (bin `rim`) | Keymap (`keymap.rs`), `:` commands (`commands.rs`), event loop (`app.rs`). Glue only. |
+
+Data flow: key → `keymap` → `Action` → `Editor::apply`. Background checks send
+`CheckResult` over a channel → `app` stores them in `editor.diagnostics`.
+Highlights are recomputed when `Buffer::version()` changes.
+
+## Conventions
+- Positions are zero-based `(line, col)` where **col counts chars**, not bytes or screen cells.
+- Toolchain is rustc 1.87; pick dependency versions that build on it.
+- Keep `cargo clippy --workspace --all-targets` warning-free and `cargo test --workspace` green.
+- Shared types in `rim-core` are contracts: prefer additive changes (new fields/variants) over renames.

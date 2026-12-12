@@ -1,0 +1,19 @@
+//! rim-core: editor state and the shared types every other crate speaks.
+//!
+//! No terminal, no cargo, no I/O beyond reading/writing files.
+
+pub mod action;
+pub mod buffer;
+pub mod config;
+pub mod diagnostic;
+pub mod editor;
+pub mod highlight;
+pub mod mode;
+
+pub use action::{Action, Motion};
+pub use buffer::{Buffer, Position};
+pub use config::Config;
+pub use diagnostic::{Diagnostic, DiagnosticSource, Severity};
+pub use editor::{Editor, Message, MessageKind};
+pub use highlight::{HighlightKind, HighlightSpan};
+pub use mode::Mode;

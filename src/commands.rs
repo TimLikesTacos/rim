@@ -1,0 +1,53 @@
+//! `:` commands. Short, obvious names. Unknown commands are an error, never silent.
+
+use std::path::PathBuf;
+
+use rim_core::Action;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    Edit(Action),
+    /// Run `cargo check` now.
+    Check,
+    /// Run `cargo clippy` now.
+    Clippy,
+}
+
+pub fn parse(input: &str) -> Result<Vec<Command>, String> {
+    use Command::Edit;
+    let input = input.trim();
+    let (name, arg) = match input.split_once(char::is_whitespace) {
+        Some((n, a)) => (n, Some(a.trim())),
+        None => (input, None),
+    };
+    let save = || match arg {
+        Some(p) => Edit(Action::SaveAs(PathBuf::from(p))),
+        None => Edit(Action::Save),
+    };
+    Ok(match name {
+        "" => vec![],
+        "w" | "write" => vec![save()],
+        "q" | "quit" => vec![Edit(Action::Quit { force: false })],
+        "q!" | "quit!" => vec![Edit(Action::Quit { force: true })],
+        "wq" | "x" => vec![save(), Edit(Action::Quit { force: false })],
+        "check" => vec![Command::Check],
+        "clippy" => vec![Command::Clippy],
+        other => return Err(format!("unknown command: {other}")),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses() {
+        assert_eq!(parse("w").unwrap(), vec![Command::Edit(Action::Save)]);
+        assert_eq!(parse(" wq ").unwrap().len(), 2);
+        assert_eq!(
+            parse("w foo.rs").unwrap(),
+            vec![Command::Edit(Action::SaveAs("foo.rs".into()))]
+        );
+        assert!(parse("nope").is_err());
+    }
+}

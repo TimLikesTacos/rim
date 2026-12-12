@@ -1,0 +1,8 @@
+[package]
+name = "rim-rust"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rim-core.workspace = true
+ropey.workspace = true

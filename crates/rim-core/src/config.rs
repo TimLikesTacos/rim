@@ -1,0 +1,150 @@
+//! Config is deliberately tiny. Everything has a sane default; a missing
+//! file is fine. Lookup order (first found wins, no merging):
+//!   1. `./rim.toml` (project-local, next to Cargo.toml)
+//!   2. `$XDG_CONFIG_HOME/rim/config.toml` or `~/.config/rim/config.toml`
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub editor: EditorConfig,
+    pub rust: RustConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EditorConfig {
+    pub tab_width: usize,
+    pub line_numbers: bool,
+    pub relative_line_numbers: bool,
+}
+
+impl Default for EditorConfig {
+    fn default() -> Self {
+        Self {
+            tab_width: 4,
+            line_numbers: true,
+            relative_line_numbers: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RustConfig {
+    /// Run `cargo check` (and clippy, if enabled) every time a file is saved.
+    pub check_on_save: bool,
+    pub compiler: CompilerConfig,
+    pub clippy: ClippyConfig,
+}
+
+impl Default for RustConfig {
+    fn default() -> Self {
+        Self {
+            check_on_save: true,
+            compiler: CompilerConfig::default(),
+            clippy: ClippyConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CompilerConfig {
+    /// Show compiler warnings at all. Errors are always shown.
+    pub warnings: bool,
+    /// Warning codes to hide, e.g. `["dead_code", "unused_imports"]`.
+    pub ignore: Vec<String>,
+}
+
+impl Default for CompilerConfig {
+    fn default() -> Self {
+        Self {
+            warnings: true,
+            ignore: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClippyConfig {
+    pub enabled: bool,
+    /// Enable the `clippy::pedantic` group.
+    pub pedantic: bool,
+    /// Lints to hide, e.g. `["needless_return", "too_many_arguments"]` (with or without `clippy::`).
+    pub ignore: Vec<String>,
+}
+
+impl Default for ClippyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            pedantic: false,
+            ignore: Vec::new(),
+        }
+    }
+}
+
+impl Config {
+    pub fn parse(s: &str) -> Result<Self, toml::de::Error> {
+        toml::from_str(s)
+    }
+
+    /// Load config using the lookup order above. Returns the config and the
+    /// path it came from (None = defaults). A broken file is an error, not a
+    /// silent fallback, so typos don't get swallowed.
+    pub fn load(cwd: &Path) -> Result<(Self, Option<PathBuf>), String> {
+        for path in Self::candidates(cwd) {
+            if path.is_file() {
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                let cfg = Self::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+                return Ok((cfg, Some(path)));
+            }
+        }
+        Ok((Self::default(), None))
+    }
+
+    fn candidates(cwd: &Path) -> Vec<PathBuf> {
+        let mut out = vec![cwd.join("rim.toml")];
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+        if let Some(base) = base {
+            out.push(base.join("rim").join("config.toml"));
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_is_default() {
+        let c = Config::parse("").unwrap();
+        assert_eq!(c.editor.tab_width, 4);
+        assert!(c.rust.clippy.enabled);
+    }
+
+    #[test]
+    fn partial_override() {
+        let c = Config::parse(
+            "[rust.clippy]\nenabled = false\n[rust.compiler]\nignore = [\"dead_code\"]",
+        )
+        .unwrap();
+        assert!(!c.rust.clippy.enabled);
+        assert_eq!(c.rust.compiler.ignore, vec!["dead_code"]);
+        assert!(c.rust.check_on_save);
+    }
+
+    #[test]
+    fn typo_is_error() {
+        assert!(Config::parse("[rust]\ncheck_on_sav = true").is_err());
+    }
+}
