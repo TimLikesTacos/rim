@@ -1,6 +1,11 @@
 use crate::mode::Mode;
 
-/// A cursor movement. Motions are reused by operators (e.g. `d` + motion) later.
+/// A cursor movement. Motions are also the targets of operators
+/// (`Delete`, `Change`, `Yank`).
+///
+/// With an operator, `Up`/`Down`/`PageUp`/`PageDown`/`FileStart`/`FileEnd`/
+/// `GotoLine` are linewise, `LineEnd` and `WordEnd` include the target char,
+/// and the rest are exclusive (like vim).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Motion {
     Left,
@@ -17,10 +22,17 @@ pub enum Motion {
     FileEnd,
     PageUp,
     PageDown,
+    /// End of the current/next word (`e`).
+    WordEnd,
+    /// Go to a zero-based line, cursor on its first non-blank (`5G` = `GotoLine(4)`).
+    GotoLine(usize),
 }
 
 /// Everything the editor state can be asked to do. The keymap (in the `rim`
 /// binary) turns keys into `Action`s; `Editor::apply` executes them.
+///
+/// Every `apply` call is at most one undo step, except that a whole insert
+/// session (entering insert mode until leaving it) is merged into one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Move(Motion),
@@ -33,10 +45,55 @@ pub enum Action {
     OpenLineBelow,
     OpenLineAbove,
     DeleteBackward,
+    /// `x` in normal mode (fills the register), `Del` in insert mode.
     DeleteForward,
+    /// `dd`. Fills the register (linewise).
     DeleteLine,
     Undo,
     Redo,
+
+    // --- operators and the (single, unnamed) register ---
+    /// `d{motion}`.
+    Delete(Motion),
+    /// `c{motion}`: delete, then insert mode. `cw` acts like `ce`, as in vim.
+    Change(Motion),
+    /// `y{motion}`.
+    Yank(Motion),
+    /// `yy`.
+    YankLine,
+    /// `cc` / `S`: replace the line's text, keeping its indent.
+    ChangeLine,
+    /// `p`: after the cursor (charwise) or below the line (linewise).
+    PasteAfter,
+    /// `P`: before the cursor (charwise) or above the line (linewise).
+    PasteBefore,
+
+    // --- visual mode (enter with `SetMode(Mode::Visual | Mode::VisualLine)`) ---
+    /// `d` / `x` in visual mode.
+    VisualDelete,
+    /// `y` in visual mode.
+    VisualYank,
+    /// `c` / `s` in visual mode.
+    VisualChange,
+
+    /// Run an action `n` times as one undo step (`3j`, `5dd`, `2dw`).
+    /// For operators the count applies to the motion / number of lines, so
+    /// the register gets everything (`5dd` then `p` pastes all 5 lines).
+    Repeat(usize, Box<Action>),
+
+    // --- search ---
+    /// `/pattern<Enter>`: plain substring search forward, wrapping. An empty
+    /// pattern reuses the last one.
+    Search(String),
+    /// `n`
+    SearchNext,
+    /// `N`
+    SearchPrev,
+
+    // --- diagnostics ---
+    /// Jump to the next diagnostic in this file (wrapping) and show its message.
+    NextDiagnostic,
+    PrevDiagnostic,
 
     // --- command line (`:`) ---
     CommandInput(char),

@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use ropey::Rope;
@@ -18,9 +18,17 @@ impl Position {
 }
 
 /// A text buffer backed by a rope.
+///
+/// Like vim, the file's final line ending terminates the last line rather
+/// than starting a new empty one: it is stripped on load and written back on
+/// save, so `"a\nb\n"` is the two lines `a` and `b`. Non-empty files are
+/// always saved with a final line ending (rustfmt wants one anyway).
 #[derive(Debug, Clone)]
 pub struct Buffer {
+    /// The text without the file's final line ending.
     text: Rope,
+    /// Line ending for new lines and the end of the file: `"\n"` or `"\r\n"`.
+    eol: &'static str,
     path: Option<PathBuf>,
     dirty: bool,
     /// Bumped on every edit. Consumers (highlighter, etc.) cache on this.
@@ -28,22 +36,28 @@ pub struct Buffer {
 }
 
 impl Buffer {
-    pub fn empty() -> Self {
+    fn from_rope(mut text: Rope, path: Option<PathBuf>) -> Self {
+        let eol = detect_eol(&text);
+        let n = text.len_chars();
+        if n > 0 && text.char(n - 1) == '\n' {
+            let cr = n > 1 && text.char(n - 2) == '\r';
+            text.remove(n - 1 - usize::from(cr)..n);
+        }
         Self {
-            text: Rope::new(),
-            path: None,
+            text,
+            eol,
+            path,
             dirty: false,
             version: 0,
         }
     }
 
+    pub fn empty() -> Self {
+        Self::from_rope(Rope::new(), None)
+    }
+
     pub fn from_text(s: &str) -> Self {
-        Self {
-            text: Rope::from_str(s),
-            path: None,
-            dirty: false,
-            version: 0,
-        }
+        Self::from_rope(Rope::from_str(s), None)
     }
 
     /// Open a file. A path that doesn't exist yet gives an empty buffer bound
@@ -54,12 +68,7 @@ impl Buffer {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Rope::new(),
             Err(e) => return Err(e),
         };
-        Ok(Self {
-            text,
-            path: Some(absolute(path)),
-            dirty: false,
-            version: 0,
-        })
+        Ok(Self::from_rope(text, Some(absolute(path))))
     }
 
     pub fn save(&mut self) -> io::Result<()> {
@@ -77,12 +86,17 @@ impl Buffer {
     }
 
     fn write_to(&mut self, path: &Path) -> io::Result<()> {
-        let f = File::create(path)?;
-        self.text.write_to(BufWriter::new(f))?;
+        let mut w = BufWriter::new(File::create(path)?);
+        self.text.write_to(&mut w)?;
+        if self.text.len_chars() > 0 {
+            w.write_all(self.eol.as_bytes())?;
+        }
+        w.flush()?;
         self.dirty = false;
         Ok(())
     }
 
+    /// The text, without the file's final line ending (see [`Buffer`]).
     pub fn text(&self) -> &Rope {
         &self.text
     }
@@ -102,6 +116,17 @@ impl Buffer {
     /// Number of lines. Always >= 1.
     pub fn line_count(&self) -> usize {
         self.text.len_lines()
+    }
+
+    /// The line ending new lines should use: `"\r\n"` if the file's first
+    /// line ending is CRLF, else `"\n"`.
+    pub fn line_ending(&self) -> &'static str {
+        self.eol
+    }
+
+    /// Number of chars in `line`'s line ending (0, 1 or 2).
+    fn ending_len(&self, line: usize) -> usize {
+        self.text.line(line).len_chars() - self.line_len(line)
     }
 
     /// Length of a line in chars, excluding the line ending.
@@ -149,6 +174,14 @@ impl Buffer {
         Position::new(line, idx - self.text.line_to_char(line))
     }
 
+    /// The text in the half-open range [start, end), line endings included.
+    pub fn slice_string(&self, start: Position, end: Position) -> String {
+        let a = self.pos_to_char(start);
+        let b = self.pos_to_char(end);
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
+        self.text.slice(a..b).to_string()
+    }
+
     pub fn char_at(&self, pos: Position) -> Option<char> {
         if pos.line >= self.line_count() || pos.col >= self.line_len(pos.line) {
             return None;
@@ -175,21 +208,25 @@ impl Buffer {
 
     /// Delete whole line `line` including its line ending.
     pub fn delete_line(&mut self, line: usize) {
-        if line >= self.line_count() {
+        self.delete_lines(line, line);
+    }
+
+    /// Delete lines `first..=last` including their line endings. Deleting the
+    /// last line also removes the line ending before it, so no blank line is
+    /// left behind.
+    pub fn delete_lines(&mut self, first: usize, last: usize) {
+        let count = self.line_count();
+        if first >= count || first > last {
             return;
         }
-        let (start, end) = if line + 1 < self.line_count() {
-            (
-                self.text.line_to_char(line),
-                self.text.line_to_char(line + 1),
-            )
+        let last = last.min(count - 1);
+        let start = self.text.line_to_char(first);
+        let (start, end) = if last + 1 < count {
+            (start, self.text.line_to_char(last + 1))
+        } else if first > 0 {
+            (start - self.ending_len(first - 1), self.text.len_chars())
         } else {
-            // Last line: also eat the newline before it so no blank line is left.
-            let s = self.text.line_to_char(line);
-            (
-                s.saturating_sub(usize::from(line > 0)),
-                self.text.len_chars(),
-            )
+            (start, self.text.len_chars())
         };
         if start < end {
             self.text.remove(start..end);
@@ -197,9 +234,26 @@ impl Buffer {
         }
     }
 
+    /// Replace the whole text (used by undo/redo). Counts as an edit.
+    pub(crate) fn restore(&mut self, text: Rope) {
+        self.text = text;
+        self.touch();
+    }
+
     fn touch(&mut self) {
         self.dirty = true;
         self.version += 1;
+    }
+}
+
+/// `"\r\n"` if the first line ending is CRLF, else `"\n"`.
+fn detect_eol(text: &Rope) -> &'static str {
+    let first = text.line(0);
+    let n = first.len_chars();
+    if n >= 2 && first.char(n - 1) == '\n' && first.char(n - 2) == '\r' {
+        "\r\n"
+    } else {
+        "\n"
     }
 }
 
@@ -238,5 +292,67 @@ mod tests {
         assert_eq!(b.text().to_string(), "a");
         b.delete_line(0);
         assert_eq!(b.text().to_string(), "");
+    }
+
+    #[test]
+    fn delete_last_line_crlf() {
+        let mut b = Buffer::from_text("a\r\nb\r\nc");
+        b.delete_line(2);
+        assert_eq!(b.text().to_string(), "a\r\nb");
+        let mut b = Buffer::from_text("a\r\nb\r\n");
+        b.delete_line(1);
+        assert_eq!(b.text().to_string(), "a");
+    }
+
+    #[test]
+    fn delete_line_range() {
+        let mut b = Buffer::from_text("a\nb\nc\nd");
+        b.delete_lines(1, 2);
+        assert_eq!(b.text().to_string(), "a\nd");
+        b.delete_lines(0, 5);
+        assert_eq!(b.text().to_string(), "");
+        assert_eq!(b.line_count(), 1);
+    }
+
+    #[test]
+    fn trailing_newline_is_not_a_line() {
+        let b = Buffer::from_text("a\nb\n");
+        assert_eq!(b.line_count(), 2);
+        assert_eq!(b.text().to_string(), "a\nb");
+        assert_eq!(
+            b.slice_string(Position::new(0, 1), Position::new(1, 1)),
+            "\nb"
+        );
+        assert_eq!(Buffer::from_text("\n").line_count(), 1);
+        assert_eq!(Buffer::from_text("").line_count(), 1);
+        assert_eq!(Buffer::from_text("a\n\n").line_count(), 2);
+        assert_eq!(Buffer::from_text("a\r\n").text().to_string(), "a");
+    }
+
+    #[test]
+    fn detects_line_ending() {
+        assert_eq!(Buffer::from_text("a\r\nb").line_ending(), "\r\n");
+        assert_eq!(Buffer::from_text("a\r\n").line_ending(), "\r\n");
+        assert_eq!(Buffer::from_text("a\nb").line_ending(), "\n");
+        assert_eq!(Buffer::from_text("").line_ending(), "\n");
+    }
+
+    #[test]
+    fn save_round_trips_final_newline() {
+        let path = std::env::temp_dir().join(format!("rim_core_eol_{}.rs", std::process::id()));
+        for (input, saved) in [
+            ("a\nb\n", "a\nb\n"),
+            ("a\nb", "a\nb\n"),
+            ("a\r\nb\r\n", "a\r\nb\r\n"),
+            ("", ""),
+        ] {
+            let mut b = Buffer::from_text(input);
+            b.save_as(&path).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+            assert!(!b.is_dirty());
+            let reopened = Buffer::open(&path).unwrap();
+            assert_eq!(reopened.text(), b.text());
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 }
