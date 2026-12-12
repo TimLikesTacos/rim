@@ -5,7 +5,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use rim_core::{DiagnosticSource, Editor, MessageKind, Mode, Severity};
+use rim_core::{DiagnosticSource, Editor, MessageKind, Severity};
 use unicode_width::UnicodeWidthStr;
 
 use crate::text::truncate;
@@ -106,12 +106,12 @@ pub fn draw_status(frame: &mut Frame, area: Rect, editor: &Editor, spinner: char
     frame.render_widget(Paragraph::new(Line::from(spans)).style(bar), area);
 }
 
-/// `:command` while typing one (scrolled so the cursor stays visible),
+/// `:command` or `/search` while typing one (scrolled so the cursor stays visible),
 /// otherwise the current message, truncated to fit.
 pub fn draw_bottom(frame: &mut Frame, area: Rect, editor: &Editor) {
     let width = area.width as usize;
-    if editor.mode == Mode::Command {
-        let text = format!(":{}", editor.command_line);
+    if editor.mode.is_prompt() {
+        let text = format!("{}{}", editor.mode.prompt_char(), editor.command_line);
         let mut shown = text.as_str();
         // Drop chars from the front until the text plus cursor cell fits.
         while shown.width() + 1 > width && !shown.is_empty() {

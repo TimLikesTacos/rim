@@ -305,7 +305,7 @@ impl Editor {
                 self.cursor.col -= 1;
             }
         }
-        if mode == Mode::Command {
+        if mode.is_prompt() {
             self.command_line.clear();
         }
         if mode.is_visual() && !self.mode.is_visual() {

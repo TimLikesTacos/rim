@@ -9,6 +9,8 @@ pub enum Mode {
     Command,
     /// Linewise visual selection (`V`).
     VisualLine,
+    /// Typing a search pattern after `/`.
+    Search,
 }
 
 impl Mode {
@@ -19,7 +21,18 @@ impl Mode {
             Mode::Visual => "VISUAL",
             Mode::Command => "COMMAND",
             Mode::VisualLine => "V-LINE",
+            Mode::Search => "SEARCH",
         }
+    }
+
+    /// Modes that type into the bottom line (`:` or `/`).
+    pub fn is_prompt(self) -> bool {
+        matches!(self, Mode::Command | Mode::Search)
+    }
+
+    /// The prompt character shown before `Editor::command_line`.
+    pub fn prompt_char(self) -> char {
+        if self == Mode::Search { '/' } else { ':' }
     }
 
     /// `Visual` or `VisualLine`.

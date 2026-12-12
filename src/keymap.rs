@@ -1,87 +1,239 @@
-//! Key -> Action translation. Vim-style modal keys, no remapping.
+//! Key -> Action translation. Vim-style modal keys, hardcoded, no remapping.
+//!
+//! Normal mode grammar: `[count] [operator] motion`, plus single-key commands.
+//! e.g. `3j`, `dw`, `2dd`, `c$`, `5G`, `gg`, `]d`.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use rim_core::{Action, Mode, Motion};
 
 pub enum Outcome {
-    /// Nothing to do (yet): unknown key, or first half of a sequence like `g`.
+    /// Nothing to do (yet): unknown key, or a partial sequence like `d` or `g`.
     None,
     Actions(Vec<Action>),
-    /// Enter pressed in command mode: run this command line.
+    /// Enter pressed in `:` mode: run this command line.
     Submit(String),
 }
 
+/// Spaces inserted for Tab. Rust style is 4 spaces, so it's hardcoded.
+const INDENT: &str = "    ";
+
 #[derive(Default)]
 pub struct Keymap {
-    /// First key of a two-key sequence (`gg`, `dd`).
-    pending: Option<char>,
+    count: Option<usize>,
+    /// Pending operator: `d`, `c` or `y`.
+    operator: Option<char>,
+    /// Pending prefix key: `g`, `]` or `[`.
+    prefix: Option<char>,
 }
 
 impl Keymap {
     pub fn handle(&mut self, mode: Mode, key: KeyEvent, command_line: &str) -> Outcome {
         match mode {
-            Mode::Normal | Mode::Visual => self.normal(key),
+            Mode::Normal => self.normal(key, false),
+            Mode::Visual | Mode::VisualLine => self.normal(key, true),
             Mode::Insert => insert(key),
-            Mode::Command => command(key, command_line),
+            Mode::Command => prompt(key, command_line, |line| Outcome::Submit(line.to_string())),
+            Mode::Search => prompt(key, command_line, |line| {
+                Outcome::Actions(vec![
+                    Action::SetMode(Mode::Normal),
+                    Action::Search(line.to_string()),
+                ])
+            }),
         }
     }
 
-    fn normal(&mut self, key: KeyEvent) -> Outcome {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn normal(&mut self, key: KeyEvent, visual: bool) -> Outcome {
         use Action::*;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let KeyCode::Char(c) = key.code else {
-            self.pending = None;
-            return match nav_key(key.code) {
-                Some(m) => one(Move(m)),
-                None => Outcome::None,
-            };
-        };
 
-        if let Some(p) = self.pending.take() {
-            return match (p, c) {
-                ('g', 'g') => one(Move(Motion::FileStart)),
-                ('d', 'd') => one(DeleteLine),
-                _ => Outcome::None,
+        if key.code == KeyCode::Esc {
+            self.reset();
+            return if visual {
+                one(SetMode(Mode::Normal))
+            } else {
+                Outcome::None
             };
         }
 
+        let c = match key.code {
+            KeyCode::Char(c) => c,
+            code => {
+                return match nav_key(code) {
+                    Some(m) => self.motion(m, visual),
+                    None => {
+                        self.reset();
+                        Outcome::None
+                    }
+                };
+            }
+        };
+
         if ctrl {
+            self.reset();
             return match c {
-                'r' => one(Redo),
+                'r' if !visual => one(Redo),
                 'd' => one(Move(Motion::PageDown)),
                 'u' => one(Move(Motion::PageUp)),
                 _ => Outcome::None,
             };
         }
 
+        // Second key of a prefix sequence.
+        if let Some(p) = self.prefix.take() {
+            return match (p, c) {
+                ('g', 'g') => match self.count.take() {
+                    Some(n) => self.motion(Motion::GotoLine(n.saturating_sub(1)), visual),
+                    None => self.motion(Motion::FileStart, visual),
+                },
+                (']', 'd') => self.counted(NextDiagnostic),
+                ('[', 'd') => self.counted(PrevDiagnostic),
+                _ => {
+                    self.reset();
+                    Outcome::None
+                }
+            };
+        }
+
+        // Counts: `0` is a motion unless a count is already being typed.
+        if let Some(d) = c.to_digit(10).filter(|&d| d != 0 || self.count.is_some()) {
+            self.count = Some(
+                self.count
+                    .unwrap_or(0)
+                    .saturating_mul(10)
+                    .saturating_add(d as usize),
+            );
+            return Outcome::None;
+        }
+
+        if let Some(m) = char_motion(c) {
+            return self.motion(m, visual);
+        }
+        if c == 'G' {
+            let m = match self.count.take() {
+                Some(n) => Motion::GotoLine(n.saturating_sub(1)),
+                None => Motion::FileEnd,
+            };
+            return self.motion(m, visual);
+        }
+        if matches!(c, 'g' | ']' | '[') {
+            self.prefix = Some(c);
+            return Outcome::None;
+        }
+
+        if visual {
+            return self.visual_command(c);
+        }
+
+        // Operators: `d`, `c`, `y`, and doubled for whole lines (`dd`, `cc`, `yy`).
+        if matches!(c, 'd' | 'c' | 'y') {
+            return match self.operator.take() {
+                Some(op) if op == c => self.counted(match c {
+                    'd' => DeleteLine,
+                    'c' => ChangeLine,
+                    _ => YankLine,
+                }),
+                Some(_) => {
+                    self.reset();
+                    Outcome::None
+                }
+                None => {
+                    self.operator = Some(c);
+                    Outcome::None
+                }
+            };
+        }
+        if self.operator.is_some() {
+            // Operator followed by something that isn't a motion: cancel.
+            self.reset();
+            return Outcome::None;
+        }
+
         let acts = match c {
-            'h' => vec![Move(Motion::Left)],
-            'j' => vec![Move(Motion::Down)],
-            'k' => vec![Move(Motion::Up)],
-            'l' => vec![Move(Motion::Right)],
-            'w' => vec![Move(Motion::WordForward)],
-            'b' => vec![Move(Motion::WordBackward)],
-            '0' => vec![Move(Motion::LineStart)],
-            '^' => vec![Move(Motion::LineFirstNonBlank)],
-            '$' => vec![Move(Motion::LineEnd)],
-            'G' => vec![Move(Motion::FileEnd)],
             'i' => vec![SetMode(Mode::Insert)],
             'a' => vec![SetMode(Mode::Insert), Move(Motion::Right)],
             'I' => vec![Move(Motion::LineFirstNonBlank), SetMode(Mode::Insert)],
             'A' => vec![SetMode(Mode::Insert), Move(Motion::LineEnd)],
             'o' => vec![OpenLineBelow],
             'O' => vec![OpenLineAbove],
-            'x' => vec![DeleteForward],
-            'u' => vec![Undo],
+            'x' => return self.counted(DeleteForward),
+            's' => return self.counted(Change(Motion::Right)),
+            'S' => return self.counted(ChangeLine),
+            'D' => vec![Delete(Motion::LineEnd)],
+            'C' => vec![Change(Motion::LineEnd)],
+            'Y' => return self.counted(YankLine),
+            'p' => return self.counted(PasteAfter),
+            'P' => return self.counted(PasteBefore),
+            'u' => return self.counted(Undo),
+            'n' => return self.counted(SearchNext),
+            'N' => return self.counted(SearchPrev),
+            'v' => vec![SetMode(Mode::Visual)],
+            'V' => vec![SetMode(Mode::VisualLine)],
             ':' => vec![SetMode(Mode::Command)],
-            'g' | 'd' => {
-                self.pending = Some(c);
-                return Outcome::None;
-            }
-            _ => return Outcome::None,
+            '/' => vec![SetMode(Mode::Search)],
+            _ => vec![],
         };
-        Outcome::Actions(acts)
+        self.reset();
+        if acts.is_empty() {
+            Outcome::None
+        } else {
+            Outcome::Actions(acts)
+        }
     }
+
+    fn visual_command(&mut self, c: char) -> Outcome {
+        use Action::*;
+        self.reset();
+        match c {
+            'd' | 'x' => one(VisualDelete),
+            'y' => one(VisualYank),
+            'c' | 's' => one(VisualChange),
+            'v' => one(SetMode(Mode::Visual)),
+            'V' => one(SetMode(Mode::VisualLine)),
+            _ => Outcome::None,
+        }
+    }
+
+    /// A motion: plain move, or the target of a pending operator.
+    fn motion(&mut self, m: Motion, visual: bool) -> Outcome {
+        let action = match self.operator.take() {
+            Some('d') if !visual => Action::Delete(m),
+            Some('c') if !visual => Action::Change(m),
+            Some('y') if !visual => Action::Yank(m),
+            _ => Action::Move(m),
+        };
+        self.counted(action)
+    }
+
+    /// Wrap in `Repeat` if a count was typed, and clear pending state.
+    fn counted(&mut self, action: Action) -> Outcome {
+        let n = self.count.unwrap_or(1);
+        self.reset();
+        one(if n > 1 {
+            Action::Repeat(n, Box::new(action))
+        } else {
+            action
+        })
+    }
+}
+
+fn char_motion(c: char) -> Option<Motion> {
+    Some(match c {
+        'h' => Motion::Left,
+        'j' => Motion::Down,
+        'k' => Motion::Up,
+        'l' => Motion::Right,
+        'w' => Motion::WordForward,
+        'b' => Motion::WordBackward,
+        'e' => Motion::WordEnd,
+        '0' => Motion::LineStart,
+        '^' => Motion::LineFirstNonBlank,
+        '$' => Motion::LineEnd,
+        _ => return None,
+    })
 }
 
 fn insert(key: KeyEvent) -> Outcome {
@@ -91,7 +243,7 @@ fn insert(key: KeyEvent) -> Outcome {
         KeyCode::Enter => one(InsertNewline),
         KeyCode::Backspace => one(DeleteBackward),
         KeyCode::Delete => one(DeleteForward),
-        KeyCode::Tab => one(InsertChar('\t')),
+        KeyCode::Tab => Outcome::Actions(INDENT.chars().map(InsertChar).collect()),
         KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => one(InsertChar(c)),
         code => match nav_key(code) {
             Some(m) => one(Move(m)),
@@ -100,11 +252,12 @@ fn insert(key: KeyEvent) -> Outcome {
     }
 }
 
-fn command(key: KeyEvent, line: &str) -> Outcome {
+/// The bottom-line prompt for `:` and `/`.
+fn prompt(key: KeyEvent, line: &str, submit: impl FnOnce(&str) -> Outcome) -> Outcome {
     match key.code {
         KeyCode::Esc => one(Action::CommandCancel),
         KeyCode::Backspace => one(Action::CommandBackspace),
-        KeyCode::Enter => Outcome::Submit(line.to_string()),
+        KeyCode::Enter => submit(line),
         KeyCode::Char(c) => one(Action::CommandInput(c)),
         _ => Outcome::None,
     }
@@ -126,4 +279,89 @@ fn nav_key(code: KeyCode) -> Option<Motion> {
 
 fn one(a: Action) -> Outcome {
     Outcome::Actions(vec![a])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Action::*;
+
+    /// Feed a key sequence in one mode; return the actions of the last key.
+    fn keys(mode: Mode, s: &str) -> Vec<Action> {
+        let mut km = Keymap::default();
+        let mut last = vec![];
+        for c in s.chars() {
+            let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+            last = match km.handle(mode, key, "") {
+                Outcome::Actions(a) => a,
+                _ => vec![],
+            };
+        }
+        last
+    }
+
+    fn n(s: &str) -> Vec<Action> {
+        keys(Mode::Normal, s)
+    }
+
+    #[test]
+    fn counts_and_motions() {
+        assert_eq!(n("j"), vec![Move(Motion::Down)]);
+        assert_eq!(n("3j"), vec![Repeat(3, Box::new(Move(Motion::Down)))]);
+        assert_eq!(n("10l"), vec![Repeat(10, Box::new(Move(Motion::Right)))]);
+        assert_eq!(n("0"), vec![Move(Motion::LineStart)]);
+        assert_eq!(n("5G"), vec![Move(Motion::GotoLine(4))]);
+        assert_eq!(n("G"), vec![Move(Motion::FileEnd)]);
+        assert_eq!(n("gg"), vec![Move(Motion::FileStart)]);
+        assert_eq!(n("7gg"), vec![Move(Motion::GotoLine(6))]);
+    }
+
+    #[test]
+    fn operators() {
+        assert_eq!(n("dw"), vec![Delete(Motion::WordForward)]);
+        assert_eq!(n("c$"), vec![Change(Motion::LineEnd)]);
+        assert_eq!(n("ye"), vec![Yank(Motion::WordEnd)]);
+        assert_eq!(n("dd"), vec![DeleteLine]);
+        assert_eq!(n("3dd"), vec![Repeat(3, Box::new(DeleteLine))]);
+        assert_eq!(
+            n("2dw"),
+            vec![Repeat(2, Box::new(Delete(Motion::WordForward)))]
+        );
+        assert_eq!(n("dgg"), vec![Delete(Motion::FileStart)]);
+        assert_eq!(n("dG"), vec![Delete(Motion::FileEnd)]);
+        assert_eq!(n("yy"), vec![YankLine]);
+        assert_eq!(n("dy"), vec![]);
+        assert_eq!(n("dyj"), vec![Move(Motion::Down)]);
+    }
+
+    #[test]
+    fn misc() {
+        assert_eq!(n("]d"), vec![NextDiagnostic]);
+        assert_eq!(n("[d"), vec![PrevDiagnostic]);
+        assert_eq!(n("/"), vec![SetMode(Mode::Search)]);
+        assert_eq!(n("p"), vec![PasteAfter]);
+    }
+
+    #[test]
+    fn visual() {
+        assert_eq!(keys(Mode::Visual, "d"), vec![VisualDelete]);
+        assert_eq!(keys(Mode::VisualLine, "y"), vec![VisualYank]);
+        assert_eq!(
+            keys(Mode::Visual, "3j"),
+            vec![Repeat(3, Box::new(Move(Motion::Down)))]
+        );
+        assert_eq!(keys(Mode::Visual, "V"), vec![SetMode(Mode::VisualLine)]);
+    }
+
+    #[test]
+    fn search_submit() {
+        let mut km = Keymap::default();
+        let out = km.handle(
+            Mode::Search,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            "foo",
+        );
+        let Outcome::Actions(a) = out else { panic!() };
+        assert_eq!(a, vec![SetMode(Mode::Normal), Search("foo".into())]);
+    }
 }

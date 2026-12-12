@@ -44,8 +44,7 @@ pub fn text_height(total_height: u16) -> usize {
 }
 
 pub fn draw(frame: &mut Frame, editor: &Editor, highlights: &[HighlightSpan]) {
-    // TODO(integrator): replace with `(editor.selection(), editor.mode == Mode::VisualLine)`.
-    let (selection, linewise) = (None, false);
+    let (selection, linewise) = (editor.selection(), editor.mode == Mode::VisualLine);
     draw_with_selection(frame, editor, highlights, selection, linewise);
 }
 
@@ -152,7 +151,7 @@ fn draw_text(
     }
     frame.render_widget(Paragraph::new(lines), area);
 
-    if editor.mode == Mode::Command {
+    if editor.mode.is_prompt() {
         return;
     }
     let row = editor.cursor.line.checked_sub(editor.scroll);
@@ -233,10 +232,15 @@ mod tests {
         let e = editor("fn main() {}\n");
         let mut t = render(&e, &[], 30, 5);
         assert_eq!(row(&t, 0), "   1 fn main() {}             ");
-        assert!(row(&t, 1).starts_with("   2 "));
+        // The final newline is not a line of its own (core contract).
+        assert!(row(&t, 1).starts_with('~'));
         assert!(row(&t, 2).starts_with('~'));
         assert!(row(&t, 3).starts_with(" NORMAL  [scratch]"));
-        assert!(row(&t, 3).trim_end().ends_with("1:1   50%"));
+        assert!(
+            row(&t, 3).trim_end().ends_with("1:1  100%"),
+            "{}",
+            row(&t, 3)
+        );
         assert_eq!(t.get_cursor_position().unwrap(), (5, 0).into());
     }
 

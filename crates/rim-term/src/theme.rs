@@ -93,7 +93,7 @@ pub fn status_mode(mode: Mode) -> Style {
     let bg = match mode {
         Mode::Normal => BLUE,
         Mode::Insert => GREEN,
-        Mode::Command => YELLOW,
+        Mode::Command | Mode::Search => YELLOW,
         // Visual and any future visual-like modes.
         _ => MAGENTA,
     };
