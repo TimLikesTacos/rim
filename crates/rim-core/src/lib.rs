@@ -14,6 +14,6 @@ pub use action::{Action, Motion};
 pub use buffer::{Buffer, Position};
 pub use config::Config;
 pub use diagnostic::{Diagnostic, DiagnosticSource, Severity};
-pub use editor::{Editor, Message, MessageKind};
+pub use editor::{Editor, Message, MessageKind, Register};
 pub use highlight::{HighlightKind, HighlightSpan};
 pub use mode::Mode;

@@ -1,0 +1,577 @@
+use std::path::PathBuf;
+
+use super::*;
+use crate::diagnostic::DiagnosticSource;
+
+fn ed(s: &str) -> Editor {
+    Editor::new(Buffer::from_text(s), Config::default())
+}
+
+fn text(e: &Editor) -> String {
+    e.buffer.text().to_string()
+}
+
+fn typ(e: &mut Editor, s: &str) {
+    for c in s.chars() {
+        if c == '\n' {
+            e.apply(Action::InsertNewline);
+        } else {
+            e.apply(Action::InsertChar(c));
+        }
+    }
+}
+
+fn rep(n: usize, a: Action) -> Action {
+    Action::Repeat(n, Box::new(a))
+}
+
+#[test]
+fn insert_typing() {
+    let mut e = ed("");
+    e.apply(Action::SetMode(Mode::Insert));
+    typ(&mut e, "fn main\nx");
+    assert_eq!(text(&e), "fn main\nx");
+    assert_eq!(e.cursor, Position::new(1, 1));
+    e.apply(Action::SetMode(Mode::Normal));
+    assert_eq!(e.cursor, Position::new(1, 0));
+}
+
+#[test]
+fn word_motions() {
+    let mut e = ed("let foo = bar.baz();");
+    e.apply(Action::Move(Motion::WordForward));
+    assert_eq!(e.cursor.col, 4);
+    e.apply(Action::Move(Motion::WordForward));
+    assert_eq!(e.cursor.col, 8);
+    e.apply(Action::Move(Motion::WordBackward));
+    assert_eq!(e.cursor.col, 4);
+}
+
+#[test]
+fn word_end_motion() {
+    let mut e = ed("let foo = bar.baz();");
+    e.apply(Action::Move(Motion::WordEnd));
+    assert_eq!(e.cursor.col, 2);
+    e.apply(Action::Move(Motion::WordEnd));
+    assert_eq!(e.cursor.col, 6);
+    e.apply(Action::Move(Motion::WordEnd));
+    assert_eq!(e.cursor.col, 8);
+    e.apply(Action::Move(Motion::WordEnd));
+    assert_eq!(e.cursor.col, 12);
+    e.apply(Action::Move(Motion::WordEnd));
+    assert_eq!(e.cursor.col, 13);
+}
+
+#[test]
+fn quit_guards_dirty() {
+    let mut e = ed("x");
+    e.apply(Action::DeleteForward);
+    e.apply(Action::Quit { force: false });
+    assert!(!e.should_quit());
+    e.apply(Action::Quit { force: true });
+    assert!(e.should_quit());
+}
+
+#[test]
+fn vertical_keeps_desired_col() {
+    let mut e = ed("long line here\nab\nanother long line");
+    e.apply(Action::Move(Motion::LineEnd));
+    e.apply(Action::Move(Motion::Down));
+    assert_eq!(e.cursor, Position::new(1, 1));
+    e.apply(Action::Move(Motion::Down));
+    assert_eq!(e.cursor, Position::new(2, 16));
+}
+
+// ------------------------------------------------------------------ undo
+
+#[test]
+fn insert_session_is_one_undo_step() {
+    let mut e = ed("fn x() {}\n");
+    e.apply(Action::Move(Motion::LineEnd));
+    e.apply(Action::SetMode(Mode::Insert));
+    typ(&mut e, " // hi\nmore");
+    e.apply(Action::SetMode(Mode::Normal));
+    assert_eq!(text(&e), "fn x() { // hi\nmore}");
+    e.apply(Action::Undo);
+    assert_eq!(text(&e), "fn x() {}");
+    assert_eq!(e.cursor, Position::new(0, 8));
+    assert_eq!(e.mode, Mode::Normal);
+    e.apply(Action::Redo);
+    assert_eq!(text(&e), "fn x() { // hi\nmore}");
+    e.apply(Action::Redo);
+    assert_eq!(e.message.as_ref().unwrap().text, "already at newest change");
+}
+
+#[test]
+fn normal_edits_undo_individually() {
+    let mut e = ed("abc\ndef\nghi");
+    e.apply(Action::DeleteForward);
+    e.apply(Action::Move(Motion::Down));
+    e.apply(Action::DeleteLine);
+    assert_eq!(text(&e), "bc\nghi");
+    e.apply(Action::Undo);
+    assert_eq!(text(&e), "bc\ndef\nghi");
+    assert_eq!(e.cursor.line, 1);
+    e.apply(Action::Undo);
+    assert_eq!(text(&e), "abc\ndef\nghi");
+    assert_eq!(e.cursor, Position::new(0, 0));
+    e.apply(Action::Undo);
+    assert_eq!(e.message.as_ref().unwrap().text, "already at oldest change");
+    // A new edit clears the redo stack.
+    e.apply(Action::DeleteForward);
+    e.apply(Action::Redo);
+    assert_eq!(text(&e), "bc\ndef\nghi");
+}
+
+#[test]
+fn open_line_and_typing_is_one_step() {
+    let mut e = ed("a");
+    e.apply(Action::OpenLineBelow);
+    typ(&mut e, "b");
+    e.apply(Action::SetMode(Mode::Normal));
+    e.apply(Action::Undo);
+    assert_eq!(text(&e), "a");
+}
+
+#[test]
+fn repeat_undo() {
+    let mut e = ed("abcd");
+    for _ in 0..3 {
+        e.apply(Action::DeleteForward);
+    }
+    e.apply(rep(2, Action::Undo));
+    assert_eq!(text(&e), "bcd");
+    e.apply(rep(5, Action::Redo));
+    assert_eq!(text(&e), "d");
+}
+
+#[test]
+fn moves_are_not_undo_steps() {
+    let mut e = ed("ab\ncd");
+    e.apply(Action::DeleteForward);
+    e.apply(Action::Move(Motion::Down));
+    e.apply(Action::Undo);
+    assert_eq!(text(&e), "ab\ncd");
+}
+
+// -------------------------------------------------------- operators
+
+#[test]
+fn dd_then_p_pastes_line_below() {
+    let mut e = ed("one\ntwo\nthree\n");
+    e.apply(Action::DeleteLine);
+    assert_eq!(text(&e), "two\nthree");
+    e.apply(Action::PasteAfter);
+    assert_eq!(text(&e), "two\none\nthree");
+    assert_eq!(e.cursor, Position::new(1, 0));
+    e.apply(Action::Move(Motion::FileEnd));
+    e.apply(Action::PasteAfter);
+    assert_eq!(text(&e), "two\none\nthree\none");
+    e.apply(Action::Move(Motion::FileStart));
+    e.apply(Action::PasteBefore);
+    assert_eq!(text(&e), "one\ntwo\none\nthree\none");
+}
+
+#[test]
+fn paste_below_last_line_without_trailing_newline() {
+    let mut e = ed("a\nb");
+    e.apply(Action::YankLine);
+    e.apply(Action::Move(Motion::Down));
+    e.apply(Action::PasteAfter);
+    assert_eq!(text(&e), "a\nb\na");
+    assert_eq!(e.cursor, Position::new(2, 0));
+}
+
+#[test]
+fn count_dd_fills_register_with_all_lines() {
+    let mut e = ed("1\n2\n3\n4\n");
+    e.apply(rep(3, Action::DeleteLine));
+    assert_eq!(text(&e), "4");
+    assert_eq!(e.register.as_ref().unwrap().text, "1\n2\n3\n");
+    e.apply(Action::PasteBefore);
+    assert_eq!(text(&e), "1\n2\n3\n4");
+    e.apply(Action::Undo);
+    assert_eq!(text(&e), "4");
+}
+
+#[test]
+fn delete_word_and_paste_charwise() {
+    let mut e = ed("let foo = 1;");
+    e.apply(Action::Delete(Motion::WordForward));
+    assert_eq!(text(&e), "foo = 1;");
+    assert_eq!(e.register.as_ref().unwrap().text, "let ");
+    e.apply(Action::Move(Motion::LineEnd));
+    e.apply(Action::PasteAfter);
+    assert_eq!(text(&e), "foo = 1;let ");
+    assert_eq!(e.cursor.col, 11);
+}
+
+#[test]
+fn dw_on_last_word_stays_on_line() {
+    let mut e = ed("ab cd\n    ef");
+    e.apply(Action::Move(Motion::WordForward));
+    e.apply(Action::Delete(Motion::WordForward));
+    assert_eq!(text(&e), "ab \n    ef");
+    let mut e = ed("ab cd");
+    e.apply(Action::Move(Motion::WordForward));
+    e.apply(Action::Delete(Motion::WordForward));
+    assert_eq!(text(&e), "ab ");
+}
+
+#[test]
+fn counted_x_fills_register() {
+    let mut e = ed("abcdef");
+    e.apply(rep(3, Action::DeleteForward));
+    assert_eq!(text(&e), "def");
+    assert_eq!(e.register.as_ref().unwrap().text, "abc");
+    e.apply(rep(9, Action::DeleteForward));
+    assert_eq!(text(&e), "");
+}
+
+#[test]
+fn counted_motion_operator() {
+    let mut e = ed("a b c d");
+    e.apply(rep(2, Action::Delete(Motion::WordForward)));
+    assert_eq!(text(&e), "c d");
+    let mut e = ed("1\n2\n3\n4");
+    e.apply(rep(2, Action::Delete(Motion::Down)));
+    assert_eq!(text(&e), "4");
+}
+
+#[test]
+fn delete_to_line_end_and_x_fill_register() {
+    let mut e = ed("hello world");
+    e.apply(Action::Move(Motion::WordForward));
+    e.apply(Action::Delete(Motion::LineEnd));
+    assert_eq!(text(&e), "hello ");
+    assert_eq!(e.cursor.col, 5);
+    e.apply(Action::Move(Motion::LineStart));
+    e.apply(Action::DeleteForward);
+    assert_eq!(e.register.as_ref().unwrap().text, "h");
+    e.apply(Action::PasteAfter);
+    assert_eq!(text(&e), "ehllo ");
+}
+
+#[test]
+fn change_word_is_like_ce() {
+    let mut e = ed("foo bar");
+    e.apply(Action::Change(Motion::WordForward));
+    assert_eq!(e.mode, Mode::Insert);
+    assert_eq!(text(&e), " bar");
+    typ(&mut e, "baz");
+    e.apply(Action::SetMode(Mode::Normal));
+    assert_eq!(text(&e), "baz bar");
+    // The whole change is one undo step.
+    e.apply(Action::Undo);
+    assert_eq!(text(&e), "foo bar");
+    // On the last char of a word only that char changes.
+    e.apply(Action::Move(Motion::WordEnd));
+    e.apply(Action::Change(Motion::WordForward));
+    assert_eq!(text(&e), "fo bar");
+}
+
+#[test]
+fn change_line_keeps_indent() {
+    let mut e = ed("fn f() {\n    old();\n}");
+    e.apply(Action::Move(Motion::Down));
+    e.apply(Action::ChangeLine);
+    assert_eq!(text(&e), "fn f() {\n    \n}");
+    assert_eq!(e.cursor, Position::new(1, 4));
+    assert_eq!(e.register.as_ref().unwrap().text, "    old();\n");
+}
+
+#[test]
+fn yank_does_not_modify() {
+    let mut e = ed("abc def");
+    e.apply(Action::Move(Motion::WordForward));
+    e.apply(Action::Yank(Motion::WordBackward));
+    assert_eq!(text(&e), "abc def");
+    assert_eq!(e.register.as_ref().unwrap().text, "abc ");
+    assert_eq!(e.cursor.col, 0);
+    assert!(!e.buffer.is_dirty());
+    e.apply(Action::Undo);
+    assert_eq!(e.message.as_ref().unwrap().text, "already at oldest change");
+}
+
+#[test]
+fn paste_empty_register_is_error() {
+    let mut e = ed("x");
+    e.apply(Action::PasteAfter);
+    assert_eq!(e.message.as_ref().unwrap().kind, MessageKind::Error);
+}
+
+#[test]
+fn crlf_paste_uses_crlf() {
+    let mut e = ed("a\r\nb\r\n");
+    e.apply(Action::DeleteLine);
+    assert_eq!(e.register.as_ref().unwrap().text, "a\n");
+    e.apply(Action::PasteAfter);
+    assert_eq!(text(&e), "b\r\na");
+}
+
+// ---------------------------------------------------------------- visual
+
+#[test]
+fn visual_charwise_selection_and_delete() {
+    let mut e = ed("hello world");
+    e.apply(Action::Move(Motion::WordForward));
+    e.apply(Action::SetMode(Mode::Visual));
+    e.apply(Action::Move(Motion::WordBackward));
+    assert_eq!(
+        e.selection(),
+        Some((Position::new(0, 0), Position::new(0, 6)))
+    );
+    e.apply(Action::VisualDelete);
+    assert_eq!(text(&e), "orld");
+    assert_eq!(e.mode, Mode::Normal);
+    assert_eq!(e.selection(), None);
+    assert_eq!(e.register.as_ref().unwrap().text, "hello w");
+}
+
+#[test]
+fn visual_line_yank_and_change() {
+    let mut e = ed("a\n  b\nc\n");
+    e.apply(Action::Move(Motion::Down));
+    e.apply(Action::SetMode(Mode::VisualLine));
+    e.apply(Action::Move(Motion::Down));
+    assert_eq!(
+        e.selection(),
+        Some((Position::new(1, 0), Position::new(2, 0)))
+    );
+    e.apply(Action::VisualYank);
+    assert_eq!(e.mode, Mode::Normal);
+    assert_eq!(e.cursor.line, 1);
+    let reg = e.register.clone().unwrap();
+    assert!(reg.linewise);
+    assert_eq!(reg.text, "  b\nc\n");
+
+    e.apply(Action::SetMode(Mode::VisualLine));
+    e.apply(Action::VisualChange);
+    assert_eq!(e.mode, Mode::Insert);
+    assert_eq!(text(&e), "a\n  \nc");
+}
+
+#[test]
+fn switching_visual_kinds_keeps_anchor() {
+    let mut e = ed("abc\ndef");
+    e.apply(Action::Move(Motion::Right));
+    e.apply(Action::SetMode(Mode::Visual));
+    e.apply(Action::Move(Motion::Down));
+    e.apply(Action::SetMode(Mode::VisualLine));
+    assert_eq!(e.visual_anchor, Position::new(0, 1));
+    e.apply(Action::VisualDelete);
+    assert_eq!(text(&e), "");
+}
+
+#[test]
+fn visual_delete_across_lines() {
+    let mut e = ed("abc\ndef");
+    e.apply(Action::Move(Motion::Right));
+    e.apply(Action::SetMode(Mode::Visual));
+    e.apply(Action::Move(Motion::Down));
+    e.apply(Action::VisualDelete);
+    assert_eq!(text(&e), "af");
+    e.apply(Action::Undo);
+    assert_eq!(text(&e), "abc\ndef");
+}
+
+// ----------------------------------------------------------------- counts
+
+#[test]
+fn counted_moves() {
+    let mut e = ed("0\n1\n2\n3\n4\n5");
+    e.apply(rep(3, Action::Move(Motion::Down)));
+    assert_eq!(e.cursor.line, 3);
+    e.apply(rep(0, Action::Move(Motion::Up)));
+    assert_eq!(e.cursor.line, 2);
+    e.apply(Action::Move(Motion::GotoLine(5)));
+    assert_eq!(e.cursor.line, 5);
+}
+
+// ----------------------------------------------------------------- search
+
+#[test]
+fn search_forward_wraps_and_repeats() {
+    let mut e = ed("foo bar\nbaz foo\nfoo");
+    e.apply(Action::Search("foo".into()));
+    assert_eq!(e.cursor, Position::new(1, 4));
+    e.apply(Action::SearchNext);
+    assert_eq!(e.cursor, Position::new(2, 0));
+    e.apply(Action::SearchNext);
+    assert_eq!(e.cursor, Position::new(0, 0));
+    assert!(e.message.as_ref().unwrap().text.contains("BOTTOM"));
+    e.apply(Action::SearchPrev);
+    assert_eq!(e.cursor, Position::new(2, 0));
+    e.apply(Action::SearchPrev);
+    assert_eq!(e.cursor, Position::new(1, 4));
+    e.apply(Action::Search(String::new()));
+    assert_eq!(e.cursor, Position::new(2, 0));
+}
+
+#[test]
+fn search_not_found_and_unicode() {
+    let mut e = ed("héllo wörld");
+    e.apply(Action::Search("zzz".into()));
+    let msg = e.message.clone().unwrap();
+    assert_eq!(msg.kind, MessageKind::Error);
+    assert_eq!(msg.text, "pattern not found: zzz");
+    e.apply(Action::Search("wö".into()));
+    assert_eq!(e.cursor, Position::new(0, 6));
+    assert_eq!(e.last_search.as_deref(), Some("wö"));
+}
+
+#[test]
+fn search_next_without_pattern() {
+    let mut e = ed("x");
+    e.apply(Action::SearchNext);
+    assert_eq!(e.message.as_ref().unwrap().kind, MessageKind::Error);
+}
+
+// ------------------------------------------------------------ diagnostics
+
+fn diag(path: &str, line: usize, col: usize, sev: Severity, msg: &str) -> Diagnostic {
+    Diagnostic {
+        path: PathBuf::from(path),
+        start: Position::new(line, col),
+        end: Position::new(line, col + 1),
+        severity: sev,
+        source: DiagnosticSource::Compiler,
+        code: None,
+        message: msg.into(),
+    }
+}
+
+#[test]
+fn diagnostic_navigation_wraps() {
+    let dir = std::env::temp_dir();
+    let path = dir.join("rim_core_diag_nav_test.rs");
+    let mut buf = Buffer::from_text("aaa\nbbb\nccc\n");
+    buf.save_as(&path).unwrap();
+    let p = buf.path().unwrap().to_str().unwrap().to_string();
+    let _ = std::fs::remove_file(&path);
+    let mut e = Editor::new(buf, Config::default());
+    e.diagnostics = vec![
+        diag(&p, 2, 1, Severity::Warning, "third"),
+        diag(&p, 1, 9, Severity::Error, "second"),
+        diag("/other/file.rs", 0, 2, Severity::Error, "elsewhere"),
+        diag(&p, 0, 0, Severity::Warning, "first"),
+    ];
+    e.apply(Action::NextDiagnostic);
+    // Past end of line -> clamped onto the line.
+    assert_eq!(e.cursor, Position::new(1, 2));
+    let m = e.message.clone().unwrap();
+    assert_eq!((m.text.as_str(), m.kind), ("second", MessageKind::Error));
+    e.apply(Action::NextDiagnostic);
+    assert_eq!(e.cursor, Position::new(2, 1));
+    e.apply(Action::NextDiagnostic);
+    assert_eq!(e.cursor, Position::new(0, 0));
+    assert_eq!(e.message.as_ref().unwrap().text, "first");
+    e.apply(Action::PrevDiagnostic);
+    assert_eq!(e.cursor, Position::new(2, 1));
+    e.apply(Action::PrevDiagnostic);
+    assert_eq!(e.cursor, Position::new(1, 2));
+}
+
+#[test]
+fn no_diagnostics_message() {
+    let mut e = ed("x");
+    e.apply(Action::NextDiagnostic);
+    assert_eq!(e.message.as_ref().unwrap().text, "no diagnostics");
+}
+
+// ------------------------------------------------------------ auto-indent
+
+#[test]
+fn newline_copies_indent_and_indents_after_brace() {
+    let mut e = ed("");
+    e.apply(Action::SetMode(Mode::Insert));
+    typ(&mut e, "fn main() {\nlet x = 1;\nif x {\nfoo(\n1,\n)\n}\n}");
+    assert_eq!(
+        text(&e),
+        "fn main() {\n    let x = 1;\n    if x {\n        foo(\n            1,\n        )\n    }\n}"
+    );
+}
+
+#[test]
+fn newline_between_braces_splits() {
+    let mut e = ed("    fn f() {}");
+    e.apply(Action::Move(Motion::LineEnd));
+    e.apply(Action::SetMode(Mode::Insert));
+    e.apply(Action::InsertNewline);
+    assert_eq!(text(&e), "    fn f() {\n        \n    }");
+    assert_eq!(e.cursor, Position::new(1, 8));
+}
+
+#[test]
+fn open_line_indents() {
+    let mut e = ed("    if x {\n    }");
+    e.apply(Action::OpenLineBelow);
+    assert_eq!(e.cursor, Position::new(1, 8));
+    e.apply(Action::SetMode(Mode::Normal));
+    // Unused auto-indent is dropped on Esc.
+    assert_eq!(text(&e), "    if x {\n\n    }");
+    e.apply(Action::Move(Motion::Down));
+    e.apply(Action::OpenLineAbove);
+    assert_eq!(e.cursor, Position::new(2, 8));
+    typ(&mut e, "y");
+    assert_eq!(text(&e), "    if x {\n\n        y\n    }");
+}
+
+#[test]
+fn enter_on_blank_indented_line_strips_it() {
+    let mut e = ed("    x {");
+    e.apply(Action::Move(Motion::LineEnd));
+    e.apply(Action::SetMode(Mode::Insert));
+    e.apply(Action::Move(Motion::Right));
+    typ(&mut e, "\n\n");
+    assert_eq!(text(&e), "    x {\n\n        ");
+}
+
+#[test]
+fn backspace_in_indent_removes_a_level() {
+    let mut e = ed("        x");
+    e.apply(Action::Move(Motion::LineFirstNonBlank));
+    e.apply(Action::SetMode(Mode::Insert));
+    e.apply(Action::DeleteBackward);
+    assert_eq!(text(&e), "    x");
+    e.apply(Action::DeleteBackward);
+    assert_eq!(text(&e), "x");
+}
+
+#[test]
+fn backspace_at_line_start_joins_crlf() {
+    let mut e = ed("ab\r\ncd");
+    e.apply(Action::Move(Motion::Down));
+    e.apply(Action::SetMode(Mode::Insert));
+    e.apply(Action::Move(Motion::LineStart));
+    e.apply(Action::DeleteBackward);
+    assert_eq!(text(&e), "abcd");
+    assert_eq!(e.cursor, Position::new(0, 2));
+}
+
+#[test]
+fn crlf_newline() {
+    let mut e = ed("a {\r\n}");
+    e.apply(Action::OpenLineBelow);
+    assert_eq!(text(&e), "a {\r\n    \r\n}");
+}
+
+// ----------------------------------------------------- trailing newline
+
+#[test]
+fn trailing_newline_cursor_and_edits() {
+    let mut e = ed("a\nb\n");
+    e.apply(Action::Move(Motion::FileEnd));
+    assert_eq!(e.cursor, Position::new(1, 0));
+    e.apply(Action::Move(Motion::Down));
+    assert_eq!(e.cursor, Position::new(1, 0));
+    e.apply(Action::DeleteLine);
+    assert_eq!(text(&e), "a");
+    assert_eq!(e.cursor, Position::new(0, 0));
+    e.apply(Action::OpenLineBelow);
+    typ(&mut e, "c");
+    assert_eq!(text(&e), "a\nc");
+    e.apply(Action::SetMode(Mode::Normal));
+    e.apply(Action::Delete(Motion::FileEnd));
+    assert_eq!(text(&e), "a");
+}

@@ -1,8 +1,14 @@
+use ropey::Rope;
+
 use crate::action::{Action, Motion};
 use crate::buffer::{Buffer, Position};
 use crate::config::Config;
-use crate::diagnostic::{Diagnostic, DiagnosticSource};
+use crate::diagnostic::{Diagnostic, DiagnosticSource, Severity};
 use crate::mode::Mode;
+
+/// One indent level. Rust-only editor, so this is hardcoded (rustfmt default).
+const INDENT: &str = "    ";
+const INDENT_WIDTH: usize = INDENT.len();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageKind {
@@ -15,6 +21,40 @@ pub enum MessageKind {
 pub struct Message {
     pub text: String,
     pub kind: MessageKind,
+}
+
+/// The unnamed register filled by deletes and yanks.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Register {
+    /// Line endings are always `\n` here; they are converted on paste.
+    /// Linewise text ends with `\n`.
+    pub text: String,
+    /// Whole lines (`dd`, `yy`, `V`) rather than a run of chars.
+    pub linewise: bool,
+}
+
+/// Buffer state saved for undo/redo. Ropes share structure, so these are cheap.
+#[derive(Debug, Clone)]
+struct Snapshot {
+    text: Rope,
+    cursor: Position,
+    version: u64,
+}
+
+/// Text an operator acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Range {
+    /// Half-open char range, start <= end.
+    Chars(Position, Position),
+    /// Inclusive line range, first <= last.
+    Lines(usize, usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Delete,
+    Change,
+    Yank,
 }
 
 /// All editor state. Single buffer for now; splits/tabs come later.
@@ -37,6 +77,16 @@ pub struct Editor {
     pub scroll: usize,
     /// Text area height, set by the UI each frame.
     pub view_height: usize,
+    /// The unnamed register (`None` until something is deleted or yanked).
+    pub register: Option<Register>,
+    /// Last search pattern, for `n` / `N`.
+    pub last_search: Option<String>,
+    /// Where visual mode started; the selection spans anchor..=cursor.
+    pub visual_anchor: Position,
+    undo_stack: Vec<Snapshot>,
+    redo_stack: Vec<Snapshot>,
+    /// State before the current not-yet-committed undo step (an insert session).
+    pending_undo: Option<Snapshot>,
     should_quit: bool,
 }
 
@@ -54,6 +104,12 @@ impl Editor {
             config,
             scroll: 0,
             view_height: 1,
+            register: None,
+            last_search: None,
+            visual_anchor: Position::default(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            pending_undo: None,
             should_quit: false,
         }
     }
@@ -84,54 +140,122 @@ impl Editor {
             .filter(move |d| Some(d.path.as_path()) == path)
     }
 
+    /// The visual selection, normalized so start <= end, with an *inclusive*
+    /// end. `None` outside visual modes. In `Mode::VisualLine` the start col
+    /// is 0 and the end col is the last char of the line; the UI should
+    /// highlight whole lines (including empty ones) in that mode.
+    pub fn selection(&self) -> Option<(Position, Position)> {
+        let (a, b) = ordered(self.visual_anchor, self.cursor);
+        match self.mode {
+            Mode::Visual => Some((a, b)),
+            Mode::VisualLine => Some((
+                Position::new(a.line, 0),
+                Position::new(b.line, self.buffer.line_len(b.line).saturating_sub(1)),
+            )),
+            _ => None,
+        }
+    }
+
     pub fn apply(&mut self, action: Action) {
+        if is_history(&action) {
+            self.commit_pending_undo();
+            self.exec(action);
+        } else {
+            let before = self.pending_undo.take().unwrap_or_else(|| self.snapshot());
+            self.exec(action);
+            if self.mode == Mode::Insert {
+                // Keep collecting until insert mode is left.
+                self.pending_undo = Some(before);
+            } else {
+                self.push_undo(before);
+            }
+        }
+        self.scroll_to_cursor();
+    }
+
+    fn exec(&mut self, action: Action) {
         match action {
             Action::Move(m) => self.move_cursor(m),
             Action::SetMode(m) => self.set_mode(m),
 
-            Action::InsertChar(c) => {
-                let mut s = [0u8; 4];
-                self.buffer.insert(self.cursor, c.encode_utf8(&mut s));
-                self.cursor.col += 1;
-                self.desired_col = self.cursor.col;
-            }
-            Action::InsertNewline => {
-                self.buffer.insert(self.cursor, "\n");
-                self.cursor = Position::new(self.cursor.line + 1, 0);
-                self.desired_col = 0;
-            }
+            Action::InsertChar(c) => self.insert_char(c),
+            Action::InsertNewline => self.insert_newline(),
             Action::OpenLineBelow => {
-                let end = Position::new(self.cursor.line, self.buffer.line_len(self.cursor.line));
-                self.buffer.insert(end, "\n");
-                self.cursor = Position::new(self.cursor.line + 1, 0);
+                let line = self.buffer.line_string(self.cursor.line);
+                let mut indent = leading_ws(&line).to_string();
+                if opens_block(&line) {
+                    indent.push_str(INDENT);
+                }
+                let end = Position::new(self.cursor.line, line.chars().count());
+                let eol = self.buffer.line_ending();
+                self.buffer.insert(end, &format!("{eol}{indent}"));
+                self.cursor = Position::new(self.cursor.line + 1, indent.chars().count());
                 self.set_mode(Mode::Insert);
             }
             Action::OpenLineAbove => {
-                self.buffer.insert(Position::new(self.cursor.line, 0), "\n");
-                self.cursor.col = 0;
+                let line = self.buffer.line_string(self.cursor.line);
+                let mut indent = leading_ws(&line).to_string();
+                if line.trim_start().starts_with(['}', ')', ']']) {
+                    indent.push_str(INDENT);
+                }
+                let eol = self.buffer.line_ending();
+                self.buffer.insert(
+                    Position::new(self.cursor.line, 0),
+                    &format!("{indent}{eol}"),
+                );
+                self.cursor.col = indent.chars().count();
                 self.set_mode(Mode::Insert);
             }
-            Action::DeleteBackward => {
-                let idx = self.buffer.pos_to_char(self.cursor);
-                if idx > 0 {
-                    let prev = self.buffer.char_to_pos(idx - 1);
-                    self.buffer.delete(prev, self.cursor);
-                    self.cursor = prev;
-                    self.desired_col = prev.col;
-                }
-            }
+            Action::DeleteBackward => self.delete_backward(),
             Action::DeleteForward => {
-                if self.cursor.col < self.buffer.line_len(self.cursor.line) {
+                let len = self.buffer.line_len(self.cursor.line);
+                if self.cursor.col < len {
                     let next = Position::new(self.cursor.line, self.cursor.col + 1);
-                    self.buffer.delete(self.cursor, next);
+                    if self.mode == Mode::Insert {
+                        self.buffer.delete(self.cursor, next);
+                    } else {
+                        self.run_op(Op::Delete, Range::Chars(self.cursor, next));
+                    }
                     self.clamp_cursor();
                 }
             }
-            Action::DeleteLine => {
-                self.buffer.delete_line(self.cursor.line);
-                self.clamp_cursor();
+            Action::DeleteLine => self.line_op(Op::Delete, 1),
+            Action::Undo => self.undo(),
+            Action::Redo => self.redo(),
+
+            Action::Delete(m) => self.motion_op(Op::Delete, m, 1),
+            Action::Change(m) => self.motion_op(Op::Change, m, 1),
+            Action::Yank(m) => self.motion_op(Op::Yank, m, 1),
+            Action::YankLine => self.line_op(Op::Yank, 1),
+            Action::ChangeLine => self.line_op(Op::Change, 1),
+            Action::PasteAfter => self.paste(true),
+            Action::PasteBefore => self.paste(false),
+
+            Action::VisualDelete => self.visual_op(Op::Delete),
+            Action::VisualYank => self.visual_op(Op::Yank),
+            Action::VisualChange => self.visual_op(Op::Change),
+
+            Action::Repeat(n, inner) => self.repeat(n.max(1), *inner),
+
+            Action::Search(pat) => {
+                let pat = if pat.is_empty() {
+                    match self.last_search.clone() {
+                        Some(p) => p,
+                        None => return self.error("no previous search pattern"),
+                    }
+                } else {
+                    pat
+                };
+                self.last_search = Some(pat.clone());
+                self.find(&pat, true);
             }
-            Action::Undo | Action::Redo => self.error("undo/redo not implemented yet"),
+            Action::SearchNext | Action::SearchPrev => match self.last_search.clone() {
+                Some(p) => self.find(&p, action == Action::SearchNext),
+                None => self.error("no previous search pattern"),
+            },
+
+            Action::NextDiagnostic => self.goto_diagnostic(true),
+            Action::PrevDiagnostic => self.goto_diagnostic(false),
 
             Action::CommandInput(c) => self.command_line.push(c),
             Action::CommandBackspace => {
@@ -151,16 +275,41 @@ impl Editor {
                 }
             }
         }
-        self.scroll_to_cursor();
+    }
+
+    fn repeat(&mut self, n: usize, action: Action) {
+        match action {
+            Action::DeleteLine => self.line_op(Op::Delete, n),
+            Action::YankLine => self.line_op(Op::Yank, n),
+            Action::ChangeLine => self.line_op(Op::Change, n),
+            Action::Delete(m) => self.motion_op(Op::Delete, m, n),
+            Action::Change(m) => self.motion_op(Op::Change, m, n),
+            Action::Yank(m) => self.motion_op(Op::Yank, m, n),
+            Action::DeleteForward if self.mode != Mode::Insert => {
+                self.motion_op(Op::Delete, Motion::Right, n);
+            }
+            Action::Move(Motion::GotoLine(_)) => self.exec(action),
+            other => {
+                for _ in 0..n {
+                    self.exec(other.clone());
+                }
+            }
+        }
     }
 
     fn set_mode(&mut self, mode: Mode) {
-        // Leaving insert mode steps back one char, like vim.
-        if self.mode == Mode::Insert && mode == Mode::Normal && self.cursor.col > 0 {
-            self.cursor.col -= 1;
+        if self.mode == Mode::Insert && mode != Mode::Insert {
+            self.strip_blank_line();
+            // Leaving insert mode steps back one char, like vim.
+            if mode == Mode::Normal && self.cursor.col > 0 {
+                self.cursor.col -= 1;
+            }
         }
         if mode == Mode::Command {
             self.command_line.clear();
+        }
+        if mode.is_visual() && !self.mode.is_visual() {
+            self.visual_anchor = self.cursor;
         }
         self.mode = mode;
         self.clamp_cursor();
@@ -188,6 +337,411 @@ impl Editor {
         }
     }
 
+    // ---------------------------------------------------------------- undo
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            text: self.buffer.text().clone(),
+            cursor: self.cursor,
+            version: self.buffer.version(),
+        }
+    }
+
+    fn push_undo(&mut self, before: Snapshot) {
+        if self.buffer.version() != before.version {
+            self.undo_stack.push(before);
+            self.redo_stack.clear();
+        }
+    }
+
+    fn commit_pending_undo(&mut self) {
+        if let Some(before) = self.pending_undo.take() {
+            self.push_undo(before);
+        }
+    }
+
+    fn undo(&mut self) {
+        match self.undo_stack.pop() {
+            Some(snap) => {
+                self.redo_stack.push(self.snapshot());
+                self.restore(snap);
+            }
+            None => self.info("already at oldest change"),
+        }
+    }
+
+    fn redo(&mut self) {
+        match self.redo_stack.pop() {
+            Some(snap) => {
+                self.undo_stack.push(self.snapshot());
+                self.restore(snap);
+            }
+            None => self.info("already at newest change"),
+        }
+    }
+
+    fn restore(&mut self, snap: Snapshot) {
+        self.buffer.restore(snap.text);
+        self.mode = Mode::Normal;
+        self.cursor = snap.cursor;
+        self.clamp_cursor();
+        self.desired_col = self.cursor.col;
+    }
+
+    // ------------------------------------------------------------- editing
+
+    fn insert_char(&mut self, c: char) {
+        // A closing bracket typed on a blank line dedents one level.
+        if matches!(c, '}' | ')' | ']') {
+            let line = self.buffer.line_string(self.cursor.line);
+            if !line.is_empty() && line.trim().is_empty() && self.cursor.col == line.chars().count()
+            {
+                let keep = dedented_len(&line);
+                self.buffer.delete(
+                    Position::new(self.cursor.line, keep),
+                    Position::new(self.cursor.line, self.cursor.col),
+                );
+                self.cursor.col = keep;
+            }
+        }
+        let mut s = [0u8; 4];
+        self.buffer.insert(self.cursor, c.encode_utf8(&mut s));
+        self.cursor.col += 1;
+        self.desired_col = self.cursor.col;
+    }
+
+    fn insert_newline(&mut self) {
+        let line = self.buffer.line_string(self.cursor.line);
+        let before: String = line.chars().take(self.cursor.col).collect();
+        let base = leading_ws(&before).to_string();
+        let mut indent = base.clone();
+        // A line left blank doesn't keep its indent (the new line does).
+        self.strip_blank_line();
+        let eol = self.buffer.line_ending();
+        let mut text = String::from(eol);
+        if opens_block(&before) {
+            indent.push_str(INDENT);
+            text.push_str(&indent);
+            // `{|}` -> the closer goes on its own line below the cursor.
+            let open = before.trim_end().chars().last();
+            let next = line.chars().nth(self.cursor.col);
+            if matches!(
+                (open, next),
+                (Some('{'), Some('}')) | (Some('('), Some(')')) | (Some('['), Some(']'))
+            ) {
+                text.push_str(eol);
+                text.push_str(&base);
+            }
+        } else {
+            text.push_str(&indent);
+        }
+        self.buffer.insert(self.cursor, &text);
+        self.cursor = Position::new(self.cursor.line + 1, indent.chars().count());
+        self.desired_col = self.cursor.col;
+    }
+
+    fn delete_backward(&mut self) {
+        let c = self.cursor;
+        if c.col == 0 {
+            if c.line == 0 {
+                return;
+            }
+            // Join with the previous line, removing its whole line ending.
+            let prev = Position::new(c.line - 1, self.buffer.line_len(c.line - 1));
+            self.buffer.delete(prev, c);
+            self.cursor = prev;
+        } else {
+            let line = self.buffer.line_string(c.line);
+            let before: String = line.chars().take(c.col).collect();
+            // In leading spaces, backspace removes back to the previous indent stop.
+            let to = if self.mode == Mode::Insert && before.chars().all(|ch| ch == ' ') {
+                dedented_len(&before)
+            } else {
+                c.col - 1
+            };
+            let start = Position::new(c.line, to);
+            self.buffer.delete(start, c);
+            self.cursor = start;
+        }
+        self.desired_col = self.cursor.col;
+    }
+
+    /// If the cursor line is whitespace-only, empty it (vim drops unused
+    /// auto-indent the same way).
+    fn strip_blank_line(&mut self) {
+        let l = self.cursor.line;
+        let line = self.buffer.line_string(l);
+        if !line.is_empty() && line.trim().is_empty() {
+            self.buffer
+                .delete(Position::new(l, 0), Position::new(l, line.chars().count()));
+            self.cursor.col = 0;
+        }
+    }
+
+    // ----------------------------------------------- operators / registers
+
+    fn motion_op(&mut self, op: Op, m: Motion, count: usize) {
+        let range = self.motion_range(op, m, count);
+        self.run_op(op, range);
+    }
+
+    fn line_op(&mut self, op: Op, count: usize) {
+        let first = self.cursor.line;
+        let last = (first + count - 1).min(self.buffer.line_count() - 1);
+        self.run_op(op, Range::Lines(first, last));
+    }
+
+    fn visual_op(&mut self, op: Op) {
+        let Some((a, b)) = self.selection() else {
+            return;
+        };
+        let range = if self.mode == Mode::VisualLine {
+            Range::Lines(a.line, b.line)
+        } else {
+            // Inclusive end -> exclusive; on an empty line select its line ending.
+            let end = if b.col < self.buffer.line_len(b.line) {
+                Position::new(b.line, b.col + 1)
+            } else if b.line + 1 < self.buffer.line_count() {
+                Position::new(b.line + 1, 0)
+            } else {
+                b
+            };
+            Range::Chars(a, end)
+        };
+        self.mode = Mode::Normal;
+        self.run_op(op, range);
+    }
+
+    /// The text `count` repetitions of motion `m` cover from the cursor.
+    fn motion_range(&self, op: Op, m: Motion, count: usize) -> Range {
+        let c = self.cursor;
+        let last = self.buffer.line_count() - 1;
+        let page = self.view_height.max(1);
+        let linewise = |target: usize| {
+            let (a, b) = ordered(c.line, target.min(last));
+            Range::Lines(a, b)
+        };
+        match m {
+            Motion::Up => return linewise(c.line.saturating_sub(count)),
+            Motion::Down => return linewise(c.line + count),
+            Motion::PageUp => return linewise(c.line.saturating_sub(count * page)),
+            Motion::PageDown => return linewise(c.line + count * page),
+            Motion::FileStart => return linewise(0),
+            Motion::FileEnd => return linewise(last),
+            Motion::GotoLine(n) => return linewise(n),
+            _ => {}
+        }
+
+        // `cw` on a word changes to its end, like `ce` but without skipping
+        // to the next word when already on the last char.
+        let on_word = self.buffer.char_at(c).is_some_and(|ch| !ch.is_whitespace());
+        let m = if op == Op::Change && m == Motion::WordForward && on_word {
+            Motion::WordEnd
+        } else {
+            m
+        };
+        let mut p = c;
+        for i in 0..count {
+            p = match m {
+                Motion::WordEnd if i == 0 && op == Op::Change && on_word => self.word_end(p, false),
+                Motion::WordForward => {
+                    let next = self.word_forward(p);
+                    // The last word on a line: stop at the end of that line.
+                    if i + 1 == count && next.line > p.line {
+                        Position::new(p.line, self.buffer.line_len(p.line))
+                    } else {
+                        next
+                    }
+                }
+                _ => self.motion_pos(p, m),
+            };
+        }
+        let (a, mut b) = ordered(c, p);
+        if matches!(m, Motion::LineEnd | Motion::WordEnd) {
+            b.col = (b.col + 1).min(self.buffer.line_len(b.line));
+        }
+        Range::Chars(a, b)
+    }
+
+    /// Where a charwise motion lands from `p`, without normal-mode clamping.
+    fn motion_pos(&self, p: Position, m: Motion) -> Position {
+        let len = self.buffer.line_len(p.line);
+        match m {
+            Motion::Left => Position::new(p.line, p.col.saturating_sub(1)),
+            Motion::Right => Position::new(p.line, (p.col + 1).min(len)),
+            Motion::LineStart => Position::new(p.line, 0),
+            Motion::LineFirstNonBlank => Position::new(p.line, self.first_non_blank(p.line)),
+            Motion::LineEnd => Position::new(p.line, len.saturating_sub(1)),
+            Motion::WordForward => self.word_forward(p),
+            Motion::WordBackward => self.word_backward(p),
+            Motion::WordEnd => self.word_end(p, true),
+            // Linewise motions are handled by the caller.
+            _ => p,
+        }
+    }
+
+    fn run_op(&mut self, op: Op, range: Range) {
+        match range {
+            Range::Chars(a, b) => {
+                if a == b {
+                    if op == Op::Change {
+                        self.cursor = a;
+                        self.set_mode(Mode::Insert);
+                    }
+                    return;
+                }
+                let text = self.buffer.slice_string(a, b).replace("\r\n", "\n");
+                self.register = Some(Register {
+                    text,
+                    linewise: false,
+                });
+                if op != Op::Yank {
+                    self.buffer.delete(a, b);
+                }
+                self.cursor = a;
+                if op == Op::Change {
+                    self.set_mode(Mode::Insert);
+                }
+            }
+            Range::Lines(first, last) => {
+                let mut text = String::new();
+                for l in first..=last {
+                    text.push_str(&self.buffer.line_string(l));
+                    text.push('\n');
+                }
+                self.register = Some(Register {
+                    text,
+                    linewise: true,
+                });
+                let n = last - first + 1;
+                match op {
+                    Op::Yank => {
+                        self.cursor.line = first;
+                        if n > 2 {
+                            self.info(format!("{n} lines yanked"));
+                        }
+                    }
+                    Op::Delete => {
+                        self.buffer.delete_lines(first, last);
+                        let line = first.min(self.buffer.line_count() - 1);
+                        self.cursor = Position::new(line, self.first_non_blank(line));
+                        if n > 2 {
+                            self.info(format!("{n} fewer lines"));
+                        }
+                    }
+                    Op::Change => {
+                        let indent = leading_ws(&self.buffer.line_string(first)).to_string();
+                        let end = Position::new(last, self.buffer.line_len(last));
+                        self.buffer.delete(Position::new(first, 0), end);
+                        self.buffer.insert(Position::new(first, 0), &indent);
+                        self.cursor = Position::new(first, indent.chars().count());
+                        self.set_mode(Mode::Insert);
+                    }
+                }
+            }
+        }
+        self.clamp_cursor();
+        self.desired_col = self.cursor.col;
+    }
+
+    fn paste(&mut self, after: bool) {
+        let Some(reg) = self.register.clone() else {
+            return self.error("nothing to paste");
+        };
+        let eol = self.buffer.line_ending();
+        let text = if eol == "\n" {
+            reg.text
+        } else {
+            reg.text.replace('\n', eol)
+        };
+        let line = self.cursor.line;
+        if reg.linewise {
+            let target = if after { line + 1 } else { line };
+            if target < self.buffer.line_count() {
+                self.buffer.insert(Position::new(target, 0), &text);
+            } else {
+                // Below the last line: move the line ending to the front.
+                let body = text.strip_suffix(eol).unwrap_or(&text);
+                let end = Position::new(line, self.buffer.line_len(line));
+                self.buffer.insert(end, &format!("{eol}{body}"));
+            }
+            self.cursor = Position::new(target, self.first_non_blank(target));
+        } else {
+            let col = if after {
+                (self.cursor.col + 1).min(self.buffer.line_len(line))
+            } else {
+                self.cursor.col
+            };
+            let start = self.buffer.pos_to_char(Position::new(line, col));
+            self.buffer.insert(Position::new(line, col), &text);
+            // Cursor on the last pasted char, like vim.
+            let n = text.chars().count();
+            self.cursor = self.buffer.char_to_pos(start + n.saturating_sub(1));
+        }
+        self.clamp_cursor();
+        self.desired_col = self.cursor.col;
+    }
+
+    // ------------------------------------------------- search / diagnostics
+
+    fn find(&mut self, pat: &str, forward: bool) {
+        let text = self.buffer.text().to_string();
+        let rope = self.buffer.text();
+        let here = rope.char_to_byte(self.buffer.pos_to_char(self.cursor));
+        let found = if forward {
+            let start = here + text[here..].chars().next().map_or(0, char::len_utf8);
+            text[start..]
+                .find(pat)
+                .map(|i| (start + i, false))
+                .or_else(|| text.find(pat).map(|i| (i, true)))
+        } else {
+            text[..here]
+                .rfind(pat)
+                .map(|i| (i, false))
+                .or_else(|| text.rfind(pat).map(|i| (i, true)))
+        };
+        let Some((byte, wrapped)) = found else {
+            return self.error(format!("pattern not found: {pat}"));
+        };
+        self.cursor = self.buffer.char_to_pos(rope.byte_to_char(byte));
+        self.clamp_cursor();
+        self.desired_col = self.cursor.col;
+        match (wrapped, forward) {
+            (false, _) => self.info(format!("/{pat}")),
+            (true, true) => self.info("search hit BOTTOM, continuing at TOP"),
+            (true, false) => self.info("search hit TOP, continuing at BOTTOM"),
+        }
+    }
+
+    fn goto_diagnostic(&mut self, forward: bool) {
+        // Compare on positions the cursor can actually reach, so a diagnostic
+        // past the end of a line can't trap `next` on itself.
+        let mut ds: Vec<(Position, Severity, String)> = self
+            .buffer_diagnostics()
+            .map(|d| (self.reachable(d.start), d.severity, d.message.clone()))
+            .collect();
+        if ds.is_empty() {
+            return self.info("no diagnostics");
+        }
+        ds.sort_by_key(|(p, sev, _)| (*p, *sev));
+        let cur = self.cursor;
+        let target = if forward {
+            ds.iter().find(|d| d.0 > cur).or(ds.first())
+        } else {
+            ds.iter().rev().find(|d| d.0 < cur).or(ds.last())
+        };
+        let (pos, sev, msg) = target.cloned().expect("non-empty");
+        self.cursor = pos;
+        self.desired_col = pos.col;
+        if sev == Severity::Error {
+            self.error(msg);
+        } else {
+            self.info(msg);
+        }
+    }
+
+    // ------------------------------------------------------------- motions
+
     /// Max column the cursor may sit on in the current mode.
     fn max_col(&self, line: usize) -> usize {
         let len = self.buffer.line_len(line);
@@ -198,9 +752,17 @@ impl Editor {
         }
     }
 
+    fn reachable(&self, pos: Position) -> Position {
+        let p = self.buffer.clamp(pos);
+        Position::new(p.line, p.col.min(self.max_col(p.line)))
+    }
+
     fn clamp_cursor(&mut self) {
-        self.cursor.line = self.cursor.line.min(self.buffer.line_count() - 1);
-        self.cursor.col = self.cursor.col.min(self.max_col(self.cursor.line));
+        self.cursor = self.reachable(self.cursor);
+    }
+
+    fn first_non_blank(&self, line: usize) -> usize {
+        leading_ws(&self.buffer.line_string(line)).chars().count()
     }
 
     fn move_cursor(&mut self, m: Motion) {
@@ -219,11 +781,7 @@ impl Editor {
             }
             Motion::PageDown => return vertical(self, c.line + self.view_height.max(1)),
             Motion::LineStart => self.cursor.col = 0,
-            Motion::LineFirstNonBlank => {
-                let s = self.buffer.line_string(c.line);
-                self.cursor.col = s.chars().take_while(|ch| ch.is_whitespace()).count();
-                self.clamp_cursor();
-            }
+            Motion::LineFirstNonBlank => self.cursor.col = self.first_non_blank(c.line),
             Motion::LineEnd => {
                 self.cursor.col = self.max_col(c.line);
                 self.desired_col = usize::MAX;
@@ -231,8 +789,13 @@ impl Editor {
             }
             Motion::FileStart => self.cursor = Position::new(0, 0),
             Motion::FileEnd => self.cursor = Position::new(self.buffer.line_count() - 1, 0),
+            Motion::GotoLine(n) => {
+                let line = n.min(self.buffer.line_count() - 1);
+                self.cursor = Position::new(line, self.first_non_blank(line));
+            }
             Motion::WordForward => self.cursor = self.word_forward(c),
             Motion::WordBackward => self.cursor = self.word_backward(c),
+            Motion::WordEnd => self.cursor = self.word_end(c, true),
         }
         self.clamp_cursor();
         self.desired_col = self.cursor.col;
@@ -271,6 +834,28 @@ impl Editor {
         self.buffer.char_to_pos(i)
     }
 
+    /// Last char of a word (`e`). With `advance`, always moves at least one
+    /// char first, so repeated `e` walks from word end to word end.
+    fn word_end(&self, pos: Position, advance: bool) -> Position {
+        let text = self.buffer.text();
+        let len = text.len_chars();
+        let mut i = self.buffer.pos_to_char(pos);
+        if advance {
+            i += 1;
+        }
+        while i < len && class(text.char(i)) == CharClass::Space {
+            i += 1;
+        }
+        if i >= len {
+            return self.buffer.char_to_pos(len.saturating_sub(1));
+        }
+        let k = class(text.char(i));
+        while i + 1 < len && class(text.char(i + 1)) == k {
+            i += 1;
+        }
+        self.buffer.char_to_pos(i)
+    }
+
     /// Keep the cursor inside the visible window.
     pub fn scroll_to_cursor(&mut self) {
         let h = self.view_height.max(1);
@@ -279,6 +864,38 @@ impl Editor {
         } else if self.cursor.line >= self.scroll + h {
             self.scroll = self.cursor.line + 1 - h;
         }
+    }
+}
+
+/// Undo/redo (possibly repeated) manage history themselves.
+fn is_history(action: &Action) -> bool {
+    match action {
+        Action::Undo | Action::Redo => true,
+        Action::Repeat(_, inner) => is_history(inner),
+        _ => false,
+    }
+}
+
+fn ordered<T: Ord>(a: T, b: T) -> (T, T) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+fn leading_ws(s: &str) -> &str {
+    &s[..s.len() - s.trim_start().len()]
+}
+
+/// Whether a new line after `s` should be indented one more level.
+fn opens_block(s: &str) -> bool {
+    s.trim_end().ends_with(['{', '(', '['])
+}
+
+/// Length (in chars) of whitespace `ws` after removing one indent level.
+fn dedented_len(ws: &str) -> usize {
+    let n = ws.chars().count();
+    if ws.ends_with('\t') {
+        n - 1
+    } else {
+        n.saturating_sub(1) / INDENT_WIDTH * INDENT_WIDTH
     }
 }
 
@@ -300,56 +917,4 @@ fn class(c: char) -> CharClass {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn ed(s: &str) -> Editor {
-        Editor::new(Buffer::from_text(s), Config::default())
-    }
-
-    #[test]
-    fn insert_typing() {
-        let mut e = ed("");
-        e.apply(Action::SetMode(Mode::Insert));
-        for c in "fn main".chars() {
-            e.apply(Action::InsertChar(c));
-        }
-        e.apply(Action::InsertNewline);
-        e.apply(Action::InsertChar('x'));
-        assert_eq!(e.buffer.text().to_string(), "fn main\nx");
-        assert_eq!(e.cursor, Position::new(1, 1));
-        e.apply(Action::SetMode(Mode::Normal));
-        assert_eq!(e.cursor, Position::new(1, 0));
-    }
-
-    #[test]
-    fn word_motions() {
-        let mut e = ed("let foo = bar.baz();");
-        e.apply(Action::Move(Motion::WordForward));
-        assert_eq!(e.cursor.col, 4);
-        e.apply(Action::Move(Motion::WordForward));
-        assert_eq!(e.cursor.col, 8);
-        e.apply(Action::Move(Motion::WordBackward));
-        assert_eq!(e.cursor.col, 4);
-    }
-
-    #[test]
-    fn quit_guards_dirty() {
-        let mut e = ed("x");
-        e.apply(Action::DeleteForward);
-        e.apply(Action::Quit { force: false });
-        assert!(!e.should_quit());
-        e.apply(Action::Quit { force: true });
-        assert!(e.should_quit());
-    }
-
-    #[test]
-    fn vertical_keeps_desired_col() {
-        let mut e = ed("long line here\nab\nanother long line");
-        e.apply(Action::Move(Motion::LineEnd));
-        e.apply(Action::Move(Motion::Down));
-        assert_eq!(e.cursor, Position::new(1, 1));
-        e.apply(Action::Move(Motion::Down));
-        assert_eq!(e.cursor, Position::new(2, 16));
-    }
-}
+mod tests;
