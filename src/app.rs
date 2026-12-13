@@ -138,6 +138,15 @@ impl App {
             }
             Command::Check => self.start_check(CheckKind::Check),
             Command::Clippy => self.start_check(CheckKind::Clippy),
+            Command::Todo(None) => {
+                let n = crate::todo::open_count();
+                self.editor
+                    .info(format!("{n} open todo(s) in {}", crate::todo::TODO_FILE));
+            }
+            Command::Todo(Some(text)) => match crate::todo::add(&text, self.editor.buffer.path()) {
+                Ok(n) => self.editor.info(format!("todo queued ({n} open)")),
+                Err(e) => self.editor.error(format!("todo: {e}")),
+            },
         }
     }
 

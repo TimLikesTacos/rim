@@ -11,6 +11,8 @@ pub enum Command {
     Check,
     /// Run `cargo clippy` now.
     Clippy,
+    /// Queue a rim dev note in rim's TODO.md (`None`: show the count).
+    Todo(Option<String>),
 }
 
 pub fn parse(input: &str) -> Result<Vec<Command>, String> {
@@ -39,6 +41,9 @@ pub fn parse(input: &str) -> Result<Vec<Command>, String> {
             None => return Err("usage: :e <file>".into()),
         },
         "tree" => vec![Edit(Action::ToggleTree)],
+        "todo" => vec![Command::Todo(
+            arg.filter(|a| !a.is_empty()).map(String::from),
+        )],
         "check" => vec![Command::Check],
         "clippy" => vec![Command::Clippy],
         other => return Err(format!("unknown command: {other}")),

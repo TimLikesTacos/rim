@@ -29,3 +29,13 @@ Highlights are recomputed when `Buffer::version()` changes.
 - Toolchain is rustc 1.87; pick dependency versions that build on it.
 - Keep `cargo clippy --workspace --all-targets` warning-free and `cargo test --workspace` green.
 - Shared types in `rim-core` are contracts: prefer additive changes (new fields/variants) over renames.
+
+## Dev workflow
+- **`TODO.md` is the user's task queue.** They add items from inside rim with
+  `:todo <text>` while dogfooding (the path is baked in at compile time, so it
+  always lands here whatever project rim is editing). At the start of a session,
+  or when asked to "work the todos", read it, do the unchecked items, and tick
+  them (`- [x]`) when done.
+- `rim` on PATH is a symlink to `target/release/rim` (`scripts/install.sh`).
+  `.githooks/post-commit` and `post-merge` rebuild release in the background
+  (log: `target/release-build.log`).

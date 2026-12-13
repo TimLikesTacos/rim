@@ -1,6 +1,7 @@
 mod app;
 mod commands;
 mod keymap;
+mod todo;
 
 use std::path::PathBuf;
 
