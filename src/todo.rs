@@ -6,8 +6,10 @@
 
 use std::fs::OpenOptions;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use rim_core::config::TodoContext;
 
 pub const TODO_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/TODO.md");
 
@@ -15,9 +17,34 @@ const HEADER: &str = "# rim dev todos\n\n\
 Queued from inside rim with `:todo <text>`. Claude: these are tasks from the\n\
 user. Work through unchecked items and tick them (`- [x]`) when done.\n\n";
 
-/// Append a todo; returns the number of open (unchecked) items.
-pub fn add(text: &str, context: Option<&Path>) -> io::Result<usize> {
-    add_to(Path::new(TODO_FILE), text, context, now_utc())
+/// Append a todo, noting the file being edited as `how` says; returns
+/// the number of open (unchecked) items.
+pub fn add(text: &str, file: Option<&Path>, how: TodoContext) -> io::Result<usize> {
+    let context = file.and_then(|f| describe(f, how));
+    add_to(Path::new(TODO_FILE), text, context.as_deref(), now_utc())
+}
+
+/// How the note names `file`. `TODO.md` is committed (and may be public),
+/// so by default only the path inside the file's project is kept: useful
+/// later, without the home folder, machine layout or project name.
+fn describe(file: &Path, how: TodoContext) -> Option<PathBuf> {
+    match how {
+        TodoContext::None => None,
+        TodoContext::Full => Some(file.to_path_buf()),
+        TodoContext::Relative => Some(match project_root(file) {
+            Some(root) => file.strip_prefix(&root).ok()?.to_path_buf(),
+            None => PathBuf::from(file.file_name()?),
+        }),
+    }
+}
+
+/// The nearest folder above `file` holding a `.git` (dir, or file for
+/// worktrees and submodules).
+fn project_root(file: &Path) -> Option<PathBuf> {
+    file.ancestors()
+        .skip(1)
+        .find(|dir| dir.join(".git").exists())
+        .map(Path::to_path_buf)
 }
 
 /// Number of open items (0 if the file doesn't exist).
@@ -96,6 +123,28 @@ mod tests {
         let s = std::fs::read_to_string(&file).unwrap();
         assert!(s.starts_with("# rim dev todos"));
         assert!(s.contains("- [ ] make tree wider _(T, in /x/a.rs)_\n- [ ] second _(T)_\n"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn context_hides_machine_details_by_default() {
+        let dir = std::env::temp_dir().join(format!("rim-todo-ctx-{}", std::process::id()));
+        let file = dir.join("proj/src/deep/mod.rs");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(dir.join("proj/.git")).unwrap();
+        let rel = |how| describe(&file, how).map(|p| p.display().to_string());
+        assert_eq!(
+            rel(TodoContext::Relative).as_deref(),
+            Some("src/deep/mod.rs")
+        );
+        assert_eq!(rel(TodoContext::None), None);
+        assert_eq!(rel(TodoContext::Full), Some(file.display().to_string()));
+        // Outside any repo: just the file name.
+        let loose = dir.join("loose.rs");
+        assert_eq!(
+            describe(&loose, TodoContext::Relative),
+            Some(PathBuf::from("loose.rs"))
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

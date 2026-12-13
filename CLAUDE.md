@@ -39,7 +39,10 @@ Highlights are recomputed when `Buffer::version()` changes.
 ## Dev workflow
 - **`TODO.md` is the user's task queue.** They add items from inside rim with
   `:todo <text>` while dogfooding (the path is baked in at compile time, so it
-  always lands here whatever project rim is editing). At the start of a session,
+  always lands here whatever project rim is editing). Each entry notes the file
+  being edited relative to *its* project's git root (`[todo] context` in the
+  machine's config: `relative` default, `full`, `none`), so the path is a hint,
+  not a location in this repo. At the start of a session,
   or when asked to "work the todos", read it, do the unchecked items, and tick
   them (`- [x]`) when done.
 - `rim` on PATH is a symlink to `target/release/rim` (`scripts/install.sh`).

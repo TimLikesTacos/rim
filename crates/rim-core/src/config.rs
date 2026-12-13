@@ -12,6 +12,30 @@ use serde::Deserialize;
 pub struct Config {
     pub editor: EditorConfig,
     pub rust: RustConfig,
+    pub todo: TodoConfig,
+}
+
+/// `:todo` (rim dev notes, see `TODO.md`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TodoConfig {
+    /// Which file you were in, as recorded with each note.
+    pub context: TodoContext,
+}
+
+/// How a `:todo` note records the file being edited. `TODO.md` is
+/// committed, so the default keeps machine details (home folder, project
+/// names) out of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TodoContext {
+    /// Relative to the file's project (git) root: `src/main.rs`.
+    #[default]
+    Relative,
+    /// The absolute path.
+    Full,
+    /// Nothing.
+    None,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -151,6 +175,17 @@ mod tests {
         assert!(Config::parse("").unwrap().rust.format_on_save);
         let c = Config::parse("[rust]\nformat_on_save = false").unwrap();
         assert!(!c.rust.format_on_save);
+    }
+
+    #[test]
+    fn todo_context() {
+        assert_eq!(
+            Config::parse("").unwrap().todo.context,
+            TodoContext::Relative
+        );
+        let c = Config::parse("[todo]\ncontext = \"none\"").unwrap();
+        assert_eq!(c.todo.context, TodoContext::None);
+        assert!(Config::parse("[todo]\ncontext = \"absolute\"").is_err());
     }
 
     #[test]

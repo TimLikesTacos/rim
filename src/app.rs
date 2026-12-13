@@ -499,7 +499,11 @@ impl App {
                 self.editor
                     .info(format!("{n} open todo(s) in {}", crate::todo::TODO_FILE));
             }
-            Command::Todo(Some(text)) => match crate::todo::add(&text, self.editor.buffer.path()) {
+            Command::Todo(Some(text)) => match crate::todo::add(
+                &text,
+                self.editor.buffer.path(),
+                self.editor.config.todo.context,
+            ) {
                 Ok(n) => self.editor.info(format!("todo queued ({n} open)")),
                 Err(e) => self.editor.error(format!("todo: {e}")),
             },
