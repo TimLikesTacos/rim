@@ -126,7 +126,7 @@ impl Highlighter {
         };
         let mut matches = cursor.matches(&self.query, tree.root_node(), node_text);
         while let Some(m) = matches.next() {
-            for c in m.captures {
+            for c in m.captures() {
                 let Some(kind) = self.kinds[c.index as usize] else {
                     continue;
                 };

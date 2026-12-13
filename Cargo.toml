@@ -11,13 +11,12 @@ rim-core = { path = "crates/rim-core" }
 rim-term = { path = "crates/rim-term" }
 rim-rust = { path = "crates/rim-rust" }
 anyhow = "1"
-# 0.4.24+ uses let-chains (Rust 1.88) without declaring it; keep <0.4.24 while on 1.87.
-ignore = ">=0.4.23, <0.4.24"
-ratatui = "0.29"
+ignore = "0.4.35"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "underline-color", "layout-cache"] }
 nucleo-matcher = "0.3"
 ropey = "1.6"
 serde = { version = "1", features = ["derive"] }
-toml = "0.8"
+toml = "1"
 
 [package]
 name = "rim"
@@ -29,5 +28,5 @@ rim-core.workspace = true
 rim-term.workspace = true
 rim-rust.workspace = true
 anyhow.workspace = true
-notify = "8"
+notify = "9"
 ratatui.workspace = true

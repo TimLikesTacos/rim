@@ -26,7 +26,7 @@ Highlights are recomputed when `Buffer::version()` changes.
 
 ## Conventions
 - Positions are zero-based `(line, col)` where **col counts chars**, not bytes or screen cells.
-- Toolchain is rustc 1.87; pick dependency versions that build on it.
+- Toolchain: latest stable Rust (1.100 as of 2026-12). No MSRV to support, so keep dependencies current; edition 2024 features like let-chains are fine.
 - Keep `cargo clippy --workspace --all-targets` warning-free and `cargo test --workspace` green.
 - Shared types in `rim-core` are contracts: prefer additive changes (new fields/variants) over renames.
 
