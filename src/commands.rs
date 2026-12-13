@@ -19,6 +19,12 @@ pub enum Command {
     Hover,
     /// Rename the symbol under the cursor (`None`: ask for the new name).
     Rename(Option<String>),
+    /// Go to the definition of the symbol under the cursor (`gd`).
+    Definition,
+    /// List the references to the symbol under the cursor (`gr`).
+    References,
+    /// Show the code actions at the cursor (Space a).
+    CodeActions,
     /// Queue a rim dev note in rim's TODO.md (`None`: show the count).
     Todo(Option<String>),
 }
@@ -67,6 +73,16 @@ pub fn parse(input: &str) -> Result<Vec<Command>, String> {
             arg.filter(|a| !a.is_empty()).map(String::from),
         )],
         "problems" => vec![Edit(Action::ToggleProblems)],
+        "definition" | "def" => vec![Command::Definition],
+        "references" | "refs" => vec![Command::References],
+        "actions" => vec![Command::CodeActions],
+        // `:42`: go to line 42.
+        n if n.parse::<usize>().is_ok() && arg.is_none() => {
+            let n: usize = n.parse().unwrap_or(1);
+            vec![Edit(Action::Move(rim_core::Motion::GotoLine(
+                n.saturating_sub(1),
+            )))]
+        }
         other => return Err(format!("unknown command: {other}")),
     })
 }
@@ -84,5 +100,10 @@ mod tests {
             vec![Command::Edit(Action::SaveAs("foo.rs".into()))]
         );
         assert!(parse("nope").is_err());
+        assert_eq!(
+            parse("12").unwrap(),
+            vec![Command::Edit(Action::Move(rim_core::Motion::GotoLine(11)))]
+        );
+        assert_eq!(parse("refs").unwrap(), vec![Command::References]);
     }
 }

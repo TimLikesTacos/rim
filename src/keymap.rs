@@ -46,6 +46,7 @@ pub const LEADER_KEYS: &[(char, &str)] = &[
     ('e', "file tree"),
     ('p', "problems"),
     ('r', "rename symbol"),
+    ('a', "code actions"),
     ('t', "run tests"),
     ('w', "watch on/off"),
     ('s', "save all"),
@@ -126,6 +127,11 @@ impl Keymap {
 
         let c = match key.code {
             KeyCode::Char(c) => c,
+            // Terminals send Ctrl-i as Tab.
+            KeyCode::Tab if !visual => {
+                self.reset();
+                return one(JumpForward);
+            }
             code => {
                 return match nav_key(code) {
                     Some(m) => self.motion(m, visual),
@@ -147,6 +153,8 @@ impl Keymap {
                 '^' | '6' => one(AlternateFile),
                 'd' => one(Move(Motion::PageDown)),
                 'u' => one(Move(Motion::PageUp)),
+                'o' if !visual => one(JumpBack),
+                'i' if !visual => one(JumpForward),
                 _ => Outcome::None,
             };
         }
@@ -160,6 +168,14 @@ impl Keymap {
                 },
                 (']', 'd') => self.counted(NextDiagnostic),
                 ('[', 'd') => self.counted(PrevDiagnostic),
+                ('g', 'd') if !visual && self.operator.is_none() => {
+                    self.reset();
+                    Outcome::Submit("definition".into())
+                }
+                ('g', 'r') if !visual && self.operator.is_none() => {
+                    self.reset();
+                    Outcome::Submit("references".into())
+                }
                 (']', 'e') => self.counted(NextError),
                 ('[', 'e') => self.counted(PrevError),
                 ('r', c) => self.counted(ReplaceChar(c)),
@@ -346,6 +362,7 @@ impl Keymap {
             'e' => one(ToggleTree),
             'p' => one(ToggleProblems),
             'r' => Outcome::Submit("rename".into()),
+            'a' => Outcome::Submit("actions".into()),
             't' => Outcome::Submit("test".into()),
             'w' => Outcome::Submit("watch".into()),
             's' => Outcome::Submit("wa".into()),
@@ -534,6 +551,37 @@ mod tests {
         assert_eq!(n("r1"), vec![ReplaceChar('1')]);
         assert_eq!(n("/"), vec![SetMode(Mode::Search)]);
         assert_eq!(n("p"), vec![PasteAfter]);
+    }
+
+    #[test]
+    fn lsp_navigation_keys() {
+        let mut km = Keymap::default();
+        let key = |c, m| KeyEvent::new(c, m);
+        for (code, mods, want) in [
+            (KeyCode::Char('o'), KeyModifiers::CONTROL, JumpBack),
+            (KeyCode::Char('i'), KeyModifiers::CONTROL, JumpForward),
+            (KeyCode::Tab, KeyModifiers::NONE, JumpForward),
+        ] {
+            let Outcome::Actions(a) = km.handle(Mode::Normal, key(code, mods), "") else {
+                panic!()
+            };
+            assert_eq!(a, vec![want]);
+        }
+        let submit = |s: &str| {
+            let mut km = Keymap::default();
+            let mut out = Outcome::None;
+            for c in s.chars() {
+                out = km.handle(Mode::Normal, key(KeyCode::Char(c), KeyModifiers::NONE), "");
+            }
+            match out {
+                Outcome::Submit(cmd) => cmd,
+                _ => String::new(),
+            }
+        };
+        assert_eq!(submit("gd"), "definition");
+        assert_eq!(submit("gr"), "references");
+        assert_eq!(submit(" a"), "actions");
+        assert_eq!(submit("dgd"), "");
     }
 
     #[test]

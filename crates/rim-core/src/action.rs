@@ -186,4 +186,13 @@ pub enum Action {
     ApplyEdits(Vec<crate::textedit::FileEdit>),
     /// Make this the active location list (search results, references).
     ShowLocations(crate::location::LocationList),
+
+    // --- LSP navigation ---
+    /// Open a file (if needed) and put the cursor somewhere: go to
+    /// definition. Recorded in the jump list.
+    GotoLocation(std::path::PathBuf, crate::buffer::Position),
+    /// Ctrl-o: back to where the last jump started.
+    JumpBack,
+    /// Tab / Ctrl-i: forward again after `JumpBack`.
+    JumpForward,
 }

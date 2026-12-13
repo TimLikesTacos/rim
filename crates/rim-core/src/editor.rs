@@ -8,6 +8,7 @@ use crate::layout::{Area, Layout};
 use crate::mode::Mode;
 use crate::tree::FileTree;
 
+mod jumps;
 mod views;
 use views::RESIZE_HINT;
 pub use views::ViewInfo;
@@ -202,6 +203,8 @@ pub struct Editor {
     pub problems_size: Option<u16>,
     /// The active location list (search results, references), if any.
     pub locations: Option<crate::location::LocationList>,
+    /// Where jumps started, for Ctrl-o / Tab.
+    jumps: jumps::JumpList,
 }
 
 impl Editor {
@@ -249,6 +252,7 @@ impl Editor {
             tree_width: None,
             problems_size: None,
             locations: None,
+            jumps: jumps::JumpList::default(),
         }
     }
 
@@ -295,6 +299,7 @@ impl Editor {
     }
 
     pub fn apply(&mut self, action: Action) {
+        let jump_from = self.jump_origin(&action);
         if is_history(&action) {
             self.commit_pending_undo();
             self.exec(action);
@@ -307,6 +312,9 @@ impl Editor {
             } else {
                 self.push_undo(before);
             }
+        }
+        if let Some(from) = jump_from {
+            self.record_jump(from);
         }
         self.scroll_to_cursor();
     }
@@ -453,6 +461,9 @@ impl Editor {
                 self.info(format!("{}: {} result(s)", list.title, list.items.len()));
                 self.locations = Some(list);
             }
+            Action::GotoLocation(path, pos) => self.goto_location(&path, pos),
+            Action::JumpBack => self.jump_back(),
+            Action::JumpForward => self.jump_forward(),
             Action::CommandPrefill(text) => {
                 self.set_mode(Mode::Command);
                 self.command_line = text;
@@ -1456,7 +1467,10 @@ fn is_history(action: &Action) -> bool {
         | Action::PrevError
         | Action::ResizeStart
         | Action::Resize(_)
-        | Action::ShowLocations(_) => true,
+        | Action::ShowLocations(_)
+        | Action::GotoLocation(..)
+        | Action::JumpBack
+        | Action::JumpForward => true,
         Action::Repeat(_, inner) => is_history(inner),
         _ => false,
     }
