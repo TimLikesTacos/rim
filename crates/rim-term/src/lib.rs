@@ -2,6 +2,7 @@
 
 mod diagnostics;
 mod hit;
+mod locations;
 mod popup;
 mod problems;
 mod status;
@@ -141,7 +142,10 @@ pub fn draw_with_selection(
 ) {
     let r = regions(frame.area(), editor);
     if let Some(area) = r.problems {
-        problems::draw(frame, area, editor);
+        match &editor.locations {
+            Some(list) => locations::draw(frame, area, editor, list),
+            None => problems::draw(frame, area, editor),
+        }
     }
     if let Some(area) = r.tree {
         tree::draw(frame, area, editor);
@@ -600,6 +604,48 @@ mod tests {
         // Cursor is in the active (right, new) view.
         let (x, y) = t.get_cursor_position().map(|p| (p.x, p.y)).unwrap();
         assert!(x > 20 && y == 1, "cursor at {x},{y}");
+    }
+
+    #[test]
+    fn location_list_replaces_problems_panel() {
+        use rim_core::{Action, Location, LocationList};
+        let mut e = editor("x");
+        e.tree = rim_core::FileTree::new("/p".into());
+        let loc = |line, text: &str| Location {
+            path: "/p/src/main.rs".into(),
+            pos: Position::new(line, 4),
+            text: text.into(),
+        };
+        e.apply(Action::ShowLocations(LocationList {
+            title: "search: foo".into(),
+            items: vec![loc(0, "let foo = 1;"), loc(9, "foo();"), loc(20, "x")],
+            selected: 0,
+        }));
+        e.problems.height = 2;
+        e.apply(Action::ProblemsMove(2));
+        // 10 rows: panel is 4 (header + 3), from row 6 down to the status line.
+        let t = render(&e, &[], 50, 12);
+        let header = row(&t, 6);
+        assert!(header.starts_with(" search: foo (3) "), "{header}");
+        assert!(
+            header.trim_end().ends_with("Enter: jump  q: close"),
+            "{header}"
+        );
+        assert_eq!(row(&t, 7).trim_end(), " src/main.rs:1:5  let foo = 1;");
+        assert_eq!(row(&t, 8).trim_end(), " src/main.rs:10:5  foo();");
+        assert_eq!(row(&t, 9).trim_end(), " src/main.rs:21:5  x");
+        let buf = t.backend().buffer();
+        let sel = theme::tree_selected_focused().bg;
+        assert_eq!(Some(buf[(3, 9)].bg), sel);
+        assert_ne!(Some(buf[(3, 8)].bg), sel);
+        let screen = Rect::new(0, 0, 50, 12);
+        assert_eq!(hit_test(screen, &e, 3, 8), Hit::Problem(1));
+        assert_eq!(hit_test(screen, &e, 3, 6), Hit::ProblemsPanel);
+
+        // Closing the list brings the problems back.
+        e.apply(Action::CloseLocations);
+        let t = render(&e, &[], 50, 12);
+        assert!(row(&t, 6).starts_with(" PROBLEMS (0)"), "{}", row(&t, 6));
     }
 
     #[test]

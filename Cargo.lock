@@ -1298,6 +1298,7 @@ dependencies = [
 name = "rim-rust"
 version = "0.1.0"
 dependencies = [
+ "ignore",
  "rim-core",
  "ropey",
  "serde",

@@ -45,9 +45,18 @@ pub fn hit_test(screen: Rect, editor: &Editor, x: u16, y: u16) -> Hit {
         };
     }
     if let Some(p) = r.problems.filter(|p| p.contains((x, y).into())) {
-        let count = editor.diagnostics.len();
         let rows = p.height.saturating_sub(1) as usize;
-        let scroll = editor.problems.scroll.min(count.saturating_sub(rows));
+        // The panel shows the location list instead, when there is one.
+        let (count, scroll) = match &editor.locations {
+            Some(l) => (l.items.len(), crate::locations::scroll(editor, l, rows)),
+            None => {
+                let count = editor.diagnostics.len();
+                (
+                    count,
+                    editor.problems.scroll.min(count.saturating_sub(rows)),
+                )
+            }
+        };
         return match ((y - p.y) as usize).checked_sub(1).map(|r| scroll + r) {
             Some(i) if i < count => Hit::Problem(i),
             _ => Hit::ProblemsPanel,
