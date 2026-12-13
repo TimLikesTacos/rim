@@ -1,5 +1,6 @@
 mod app;
 mod commands;
+mod git;
 mod keymap;
 mod todo;
 mod watch;

@@ -101,6 +101,12 @@ pub fn draw_status(frame: &mut Frame, area: Rect, editor: &Editor, spinner: char
         ),
         Span::styled(format!(" {name}{dirty}"), bar),
     ];
+    if let Some(branch) = &editor.git_branch {
+        left.push(Span::styled(
+            format!("  ⎇ {branch}"),
+            theme::status_branch(),
+        ));
+    }
     let sections: Vec<_> = [DiagnosticSource::Compiler, DiagnosticSource::Clippy]
         .into_iter()
         .map(|s| source_section(editor, s, spinner))

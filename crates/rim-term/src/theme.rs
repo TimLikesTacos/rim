@@ -201,6 +201,11 @@ pub fn status_pass() -> Style {
     status_bar().fg(GREEN)
 }
 
+/// Git branch in the status line.
+pub fn status_branch() -> Style {
+    status_bar().fg(MAGENTA)
+}
+
 /// The watch-mode indicator in the status line.
 pub fn status_watch() -> Style {
     status_bar().fg(CYAN)

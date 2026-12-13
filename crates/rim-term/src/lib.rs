@@ -58,7 +58,11 @@ pub fn set_cursor_style(mode: Mode) {
 /// Rows the problems panel takes (header included), 0 when hidden.
 fn problems_height(total_height: u16, editor: &Editor) -> u16 {
     if editor.problems.visible {
-        (total_height / 3).clamp(4, 12)
+        let max = total_height.saturating_sub(6).max(2);
+        editor
+            .problems_size
+            .unwrap_or((total_height / 3).clamp(4, 12))
+            .clamp(2, max)
     } else {
         0
     }
@@ -95,7 +99,7 @@ pub fn regions(total: Rect, editor: &Editor) -> Regions {
     .areas(total);
     let (tree, text) = if editor.tree.visible {
         let [tree, rest] = Layout::horizontal([
-            Constraint::Length(tree::width(main.width)),
+            Constraint::Length(tree::width(main.width, editor.tree_width)),
             Constraint::Min(1),
         ])
         .areas(main);

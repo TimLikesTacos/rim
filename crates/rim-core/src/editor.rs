@@ -9,6 +9,7 @@ use crate::mode::Mode;
 use crate::tree::FileTree;
 
 mod views;
+use views::RESIZE_HINT;
 pub use views::ViewInfo;
 
 /// One indent level. Rust-only editor, so this is hardcoded (rustfmt default).
@@ -193,6 +194,12 @@ pub struct Editor {
     pub popup: Option<Popup>,
     /// rust-analyzer is starting or indexing (status line spinner).
     pub lsp_busy: bool,
+    /// Current git branch of the project, for the status line.
+    pub git_branch: Option<String>,
+    /// Sidebar width / problems panel height chosen by resizing (the UI
+    /// keeps them within the screen); None for the default size.
+    pub tree_width: Option<u16>,
+    pub problems_size: Option<u16>,
 }
 
 impl Editor {
@@ -236,6 +243,9 @@ impl Editor {
             sidebar_height: 1,
             popup: None,
             lsp_busy: false,
+            git_branch: None,
+            tree_width: None,
+            problems_size: None,
         }
     }
 
@@ -379,6 +389,9 @@ impl Editor {
                 None => self.error("no previous search pattern"),
             },
 
+            Action::NextError => self.goto_error(true),
+            Action::PrevError => self.goto_error(false),
+            Action::ReplaceChar(c) => self.replace_chars(c, 1),
             Action::NextDiagnostic => self.goto_diagnostic(true),
             Action::PrevDiagnostic => self.goto_diagnostic(false),
 
@@ -413,6 +426,8 @@ impl Editor {
             Action::CloseView => self.close_view(),
             Action::FocusView(v) => self.focus_view(v),
             Action::FocusDirection(d) => self.focus_direction(d),
+            Action::ResizeStart => self.info(RESIZE_HINT),
+            Action::Resize(d) => self.resize(d),
             Action::ScrollView(n) => self.scroll_view(n),
             Action::SetCursor(pos) => {
                 self.cursor = self.buffer.clamp(pos);
@@ -531,6 +546,7 @@ impl Editor {
             Action::DeleteForward if self.mode != Mode::Insert => {
                 self.motion_op(Op::Delete, Motion::Right, n);
             }
+            Action::ReplaceChar(c) => self.replace_chars(c, n),
             Action::Move(Motion::GotoLine(_)) => self.exec(action),
             other => {
                 for _ in 0..n {
@@ -1165,6 +1181,72 @@ impl Editor {
         }
     }
 
+    /// Replace `n` chars from the cursor with `c` (nothing if the line is
+    /// too short, like vim). The cursor ends on the last replaced char.
+    fn replace_chars(&mut self, c: char, n: usize) {
+        let pos = self.cursor;
+        if pos.col + n > self.buffer.line_len(pos.line) {
+            return;
+        }
+        self.buffer
+            .delete(pos, Position::new(pos.line, pos.col + n));
+        self.buffer.insert(pos, &c.to_string().repeat(n));
+        self.cursor.col = pos.col + n - 1;
+        self.desired_col = self.cursor.col;
+    }
+
+    /// `]e` / `[e`: the next compiler error or failing test after the cursor,
+    /// in any file (ordered by file, then position), wrapping around.
+    fn goto_error(&mut self, forward: bool) {
+        let mut errors: Vec<&Diagnostic> = self
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error && d.path.is_file())
+            .collect();
+        if errors.is_empty() {
+            return self.info("no errors or failing tests");
+        }
+        errors.sort_by(|a, b| (&a.path, a.start).cmp(&(&b.path, b.start)));
+        let here = (
+            self.buffer
+                .path()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_default(),
+            self.cursor,
+        );
+        let key = |d: &Diagnostic| (d.path.clone(), self.reachable_in(&d.path, d.start));
+        let target = if forward {
+            errors.iter().find(|d| key(d) > here).or(errors.first())
+        } else {
+            errors
+                .iter()
+                .rev()
+                .find(|d| key(d) < here)
+                .or(errors.last())
+        };
+        let d = (*target.expect("non-empty")).clone();
+        self.open_file(&d.path);
+        self.set_mode(Mode::Normal);
+        self.cursor = self.reachable(d.start);
+        self.desired_col = self.cursor.col;
+        // Keep the problems panel's selection on it.
+        if let Some(i) = self.problems_list().iter().position(|p| **p == d) {
+            self.problems.selected = i;
+        }
+        let first = d.message.lines().next().unwrap_or_default();
+        self.error(format!("{}: {first}", d.source.label()));
+    }
+
+    /// [`Self::reachable`] for a position in the active file; positions in
+    /// other files are compared as-is.
+    fn reachable_in(&self, path: &std::path::Path, pos: Position) -> Position {
+        if self.buffer.path() == Some(path) {
+            self.reachable(pos)
+        } else {
+            pos
+        }
+    }
+
     fn goto_diagnostic(&mut self, forward: bool) {
         // Compare on positions the cursor can actually reach, so a diagnostic
         // past the end of a line can't trap `next` on itself.
@@ -1362,7 +1444,11 @@ fn is_history(action: &Action) -> bool {
         | Action::TreeSelect(_)
         | Action::FindSelect(_)
         | Action::ProblemsSelect(_)
-        | Action::CommandPrefill(_) => true,
+        | Action::CommandPrefill(_)
+        | Action::NextError
+        | Action::PrevError
+        | Action::ResizeStart
+        | Action::Resize(_) => true,
         Action::Repeat(_, inner) => is_history(inner),
         _ => false,
     }

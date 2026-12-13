@@ -270,6 +270,58 @@ impl Editor {
     }
 }
 
+impl Editor {
+    /// One step of resize mode. In the tree or problems panel, that panel
+    /// changes size; elsewhere the active split does.
+    pub(crate) fn resize(&mut self, dir: Direction) {
+        let grow = matches!(dir, Direction::Right | Direction::Up);
+        let delta: i32 = if grow { 1 } else { -1 };
+        let horizontal = matches!(dir, Direction::Left | Direction::Right);
+        let done = match self.mode {
+            Mode::Tree | Mode::Find if horizontal => {
+                // The text area starts where the sidebar ends.
+                let w = (i32::from(self.text_area.x) + delta).max(1) as u16;
+                self.tree_width = Some(w);
+                format!("tree width {w}")
+            }
+            Mode::Problems if !horizontal => {
+                let h = (self.problems.height as i32 + 1 + delta).max(2) as u16;
+                self.problems_size = Some(h);
+                format!("problems height {h}")
+            }
+            _ => {
+                let axis = if horizontal {
+                    SplitDir::Vertical
+                } else {
+                    SplitDir::Horizontal
+                };
+                if !self
+                    .layout
+                    .resize(self.text_area, self.active_view, axis, delta)
+                {
+                    let way = if horizontal {
+                        "side by side"
+                    } else {
+                        "stacked"
+                    };
+                    return self.info(format!("no {way} split to resize · {RESIZE_HINT}"));
+                }
+                let area = self
+                    .views()
+                    .into_iter()
+                    .find(|v| v.active)
+                    .map(|v| v.area)
+                    .unwrap_or_default();
+                format!("split {}×{}", area.width, area.height)
+            }
+        };
+        self.info(format!("{done} · {RESIZE_HINT}"));
+    }
+}
+
+/// Shown while resize mode is on.
+pub(crate) const RESIZE_HINT: &str = "resize: ←→ width, ↑↓ height, Esc done";
+
 fn text_area(area: Area, header: bool) -> Area {
     if header {
         Area::new(

@@ -94,6 +94,17 @@ pub enum Action {
     /// Jump to the next diagnostic in this file (wrapping) and show its message.
     NextDiagnostic,
     PrevDiagnostic,
+    /// Next / previous compiler error or failing test, across all files.
+    NextError,
+    PrevError,
+    /// Resize mode was entered (Space z): show how it works.
+    ResizeStart,
+    /// Resize the focused split, or the tree / problems panel when focused:
+    /// Right/Up grow, Left/Down shrink (by one cell).
+    Resize(crate::layout::Direction),
+    /// `r{char}`: replace the char under the cursor (with a count, that
+    /// many chars).
+    ReplaceChar(char),
 
     // --- command line (`:`) ---
     CommandInput(char),

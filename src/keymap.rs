@@ -32,6 +32,8 @@ pub struct Keymap {
     prefix: Option<char>,
     /// Space was pressed; the next key picks from [`LEADER_KEYS`].
     leader: bool,
+    /// Resize mode (Space z): arrows resize until any other key.
+    resizing: bool,
 }
 
 /// Space + key. Shown in the leader popup in this order.
@@ -39,6 +41,7 @@ pub const LEADER_KEYS: &[(char, &str)] = &[
     ('v', "split vertical"),
     ('h', "split horizontal"),
     ('x', "close split"),
+    ('z', "resize (arrows)"),
     ('f', "find file"),
     ('e', "file tree"),
     ('p', "problems"),
@@ -72,6 +75,20 @@ impl Keymap {
         }
         if std::mem::take(&mut self.leader) {
             return self.leader_key(key);
+        }
+        if self.resizing {
+            let dir = match key.code {
+                KeyCode::Left => Direction::Left,
+                KeyCode::Right => Direction::Right,
+                KeyCode::Up => Direction::Up,
+                KeyCode::Down => Direction::Down,
+                // Any other key ends resize mode (and is otherwise ignored).
+                _ => {
+                    self.resizing = false;
+                    return Outcome::Actions(vec![]);
+                }
+            };
+            return one(Action::Resize(dir));
         }
         match mode {
             Mode::Normal => self.normal(key, false),
@@ -143,6 +160,9 @@ impl Keymap {
                 },
                 (']', 'd') => self.counted(NextDiagnostic),
                 ('[', 'd') => self.counted(PrevDiagnostic),
+                (']', 'e') => self.counted(NextError),
+                ('[', 'e') => self.counted(PrevError),
+                ('r', c) => self.counted(ReplaceChar(c)),
                 _ => {
                     self.reset();
                     Outcome::None
@@ -178,6 +198,10 @@ impl Keymap {
 
         if visual {
             return self.visual_command(c);
+        }
+        if c == 'r' && self.operator.is_none() {
+            self.prefix = Some('r'); // keeps the count for `3rx`
+            return Outcome::None;
         }
         if c == ' ' && self.operator.is_none() && self.count.is_none() {
             self.reset();
@@ -314,6 +338,10 @@ impl Keymap {
             'v' => one(Split(SplitDir::Vertical)),
             'h' => one(Split(SplitDir::Horizontal)),
             'x' => one(CloseView),
+            'z' => {
+                self.resizing = true;
+                one(ResizeStart)
+            }
             'f' => one(FindStart),
             'e' => one(ToggleTree),
             'p' => one(ToggleProblems),
@@ -500,6 +528,10 @@ mod tests {
     fn misc() {
         assert_eq!(n("]d"), vec![NextDiagnostic]);
         assert_eq!(n("[d"), vec![PrevDiagnostic]);
+        assert_eq!(n("]e"), vec![NextError]);
+        assert_eq!(n("rx"), vec![ReplaceChar('x')]);
+        assert_eq!(n("3r "), vec![Repeat(3, Box::new(ReplaceChar(' ')))]);
+        assert_eq!(n("r1"), vec![ReplaceChar('1')]);
         assert_eq!(n("/"), vec![SetMode(Mode::Search)]);
         assert_eq!(n("p"), vec![PasteAfter]);
     }
@@ -549,6 +581,29 @@ mod tests {
         assert!(!km.leader_pending());
         assert_eq!(n(" x"), vec![CloseView]);
         assert_eq!(n(" q"), vec![]);
+        assert_eq!(n("r"), vec![]); // waits for the replacement char
+        let mut km2 = Keymap::default();
+        let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
+        for c in [KeyCode::Char(' '), KeyCode::Char('z')] {
+            km2.handle(Mode::Normal, key(c), "");
+        }
+        for (code, d) in [
+            (KeyCode::Right, Direction::Right),
+            (KeyCode::Down, Direction::Down),
+        ] {
+            let Outcome::Actions(a) = km2.handle(Mode::Normal, key(code), "") else {
+                panic!()
+            };
+            assert_eq!(a, vec![Resize(d)]);
+        }
+        let Outcome::Actions(a) = km2.handle(Mode::Normal, key(KeyCode::Esc), "") else {
+            panic!()
+        };
+        assert!(a.is_empty());
+        let Outcome::Actions(a) = km2.handle(Mode::Normal, key(KeyCode::Right), "") else {
+            panic!()
+        };
+        assert_eq!(a, vec![Move(Motion::Right)]); // back to normal keys
 
         let ctrl_left = KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL);
         for mode in [Mode::Normal, Mode::Insert, Mode::Tree, Mode::Problems] {

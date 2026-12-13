@@ -42,6 +42,9 @@ pub struct App {
     lsp: Option<lsp::Client>,
     /// Why rust-analyzer isn't available (shown when a feature needs it).
     lsp_error: Option<String>,
+    /// When the git branch was last read (it's re-read every couple of
+    /// seconds, so switching branches elsewhere shows up).
+    branch_read: Option<Instant>,
 }
 
 impl App {
@@ -60,6 +63,7 @@ impl App {
             test_after_check: false,
             lsp: None,
             lsp_error: None,
+            branch_read: None,
         }
     }
 
@@ -76,7 +80,18 @@ impl App {
             self.editor.problems.height = rim_term::problems_rows(size.height, &self.editor);
             self.editor.scroll_to_cursor();
             self.refresh_highlights();
-            terminal.draw(|f| rim_term::draw(f, &self.editor, &self.highlights))?;
+            // Ratatui writes every changed cell, then shows the cursor
+            // before moving it into place. Without a synchronized update the
+            // terminal can paint in between, and the cursor flickers on the
+            // status line whenever its spinners redraw.
+            let mut out = std::io::stdout();
+            ratatui::crossterm::execute!(
+                out,
+                ratatui::crossterm::terminal::BeginSynchronizedUpdate
+            )?;
+            let drawn = terminal.draw(|f| rim_term::draw(f, &self.editor, &self.highlights));
+            ratatui::crossterm::execute!(out, ratatui::crossterm::terminal::EndSynchronizedUpdate)?;
+            drawn?;
             if last_mode != Some(self.editor.mode) {
                 rim_term::set_cursor_style(self.editor.mode);
                 last_mode = Some(self.editor.mode);
@@ -90,6 +105,7 @@ impl App {
             }
             self.poll_watch();
             self.poll_lsp();
+            self.refresh_branch();
 
             if event::poll(Duration::from_millis(50))? {
                 match event::read()? {
@@ -206,7 +222,7 @@ impl App {
         match outcome {
             Outcome::None => {}
             Outcome::Actions(actions) => {
-                if self.editor.mode == Mode::Normal {
+                if matches!(self.editor.mode, Mode::Normal | Mode::Tree | Mode::Problems) {
                     self.editor.message = None;
                 }
                 for a in actions {
@@ -266,6 +282,21 @@ impl App {
                 Err(e) => self.editor.error(format!("todo: {e}")),
             },
         }
+    }
+
+    fn refresh_branch(&mut self) {
+        if self
+            .branch_read
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+        {
+            return;
+        }
+        self.branch_read = Some(Instant::now());
+        let dir = self
+            .project_root
+            .clone()
+            .unwrap_or_else(|| self.editor.tree.root.clone());
+        self.editor.git_branch = crate::git::branch(&dir);
     }
 
     fn start_lsp(&mut self) {

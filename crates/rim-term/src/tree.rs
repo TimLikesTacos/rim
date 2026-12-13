@@ -12,8 +12,12 @@ use rim_core::{Editor, Finder, Mode, Severity};
 use crate::theme;
 
 /// Sidebar width (including its right border) for a terminal `total` columns wide.
-pub fn width(total: u16) -> u16 {
-    32.min(total / 3).max(12.min(total))
+pub fn width(total: u16, chosen: Option<u16>) -> u16 {
+    let default = 32.min(total / 3).max(12.min(total));
+    // A resized sidebar still leaves room for some text.
+    chosen.map_or(default, |w| {
+        w.clamp(8.min(total), total.saturating_sub(20).max(8.min(total)))
+    })
 }
 
 pub fn draw(frame: &mut Frame, area: Rect, editor: &Editor) {

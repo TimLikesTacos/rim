@@ -869,3 +869,72 @@ fn rename_edits_open_and_unopened_files() {
     assert_eq!(text(&e), "let foo = 1;");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn replace_char_with_count_and_undo() {
+    let mut e = ed("abcdef");
+    e.apply(Action::ReplaceChar('x'));
+    assert_eq!(text(&e), "xbcdef");
+    e.apply(Action::Move(Motion::Right));
+    e.apply(rep(3, Action::ReplaceChar('y')));
+    assert_eq!(text(&e), "xyyyef");
+    assert_eq!(e.cursor.col, 3);
+    e.apply(rep(9, Action::ReplaceChar('z'))); // too few chars: nothing
+    assert_eq!(text(&e), "xyyyef");
+    e.apply(Action::Undo);
+    assert_eq!(text(&e), "xbcdef");
+}
+
+#[test]
+fn next_error_cycles_across_files() {
+    let dir = temp_files(&[("a.rs", "1\n2\n3\n"), ("b.rs", "1\n2\n")]);
+    let mut e = Editor::new(Buffer::open(&dir.join("a.rs")).unwrap(), Config::default());
+    let d = |file: &str, line, sev, source| Diagnostic {
+        path: dir.join(file),
+        start: Position::new(line, 0),
+        end: Position::new(line, 1),
+        severity: sev,
+        source,
+        code: None,
+        message: format!("{file}:{line}"),
+    };
+    e.diagnostics = vec![
+        d("b.rs", 1, Severity::Error, DiagnosticSource::Test),
+        d("a.rs", 2, Severity::Error, DiagnosticSource::Compiler),
+        d("a.rs", 1, Severity::Warning, DiagnosticSource::Compiler), // skipped
+    ];
+    e.apply(Action::NextError);
+    assert_eq!(
+        (
+            e.buffer
+                .path()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            e.cursor.line
+        ),
+        ("a.rs", 2)
+    );
+    e.apply(Action::NextError);
+    assert_eq!(
+        (
+            e.buffer
+                .path()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            e.cursor.line
+        ),
+        ("b.rs", 1)
+    );
+    assert!(e.message.as_ref().unwrap().text.starts_with("test: b.rs:1"));
+    e.apply(Action::NextError); // wraps
+    assert_eq!(e.cursor.line, 2);
+    e.apply(Action::PrevError);
+    assert_eq!(e.cursor.line, 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}

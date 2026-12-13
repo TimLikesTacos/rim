@@ -1,5 +1,5 @@
 //! Split layout: a tree of views. Leaves are view ids; inner nodes split
-//! their area evenly between children.
+//! their area between children in proportion to each child's weight.
 
 /// A screen rectangle in terminal cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -51,8 +51,15 @@ pub enum Direction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Layout {
     Leaf(usize),
-    Split(SplitDir, Vec<Layout>),
+    /// Children and their weights (same length; sizes are proportional).
+    Split(SplitDir, Vec<Layout>, Vec<u32>),
 }
+
+/// Weight of a fresh split's halves. Resizing turns weights into cells.
+const EVEN: u32 = 1000;
+
+/// Smallest a view may be resized to: columns, rows (header included).
+const MIN_SIZE: (u16, u16) = (8, 3);
 
 impl Default for Layout {
     fn default() -> Self {
@@ -65,7 +72,7 @@ impl Layout {
     pub fn leaves(&self) -> Vec<usize> {
         match self {
             Layout::Leaf(v) => vec![*v],
-            Layout::Split(_, children) => children.iter().flat_map(Layout::leaves).collect(),
+            Layout::Split(_, children, _) => children.iter().flat_map(Layout::leaves).collect(),
         }
     }
 
@@ -74,15 +81,23 @@ impl Layout {
     pub fn split(&mut self, target: usize, new: usize, dir: SplitDir) -> bool {
         match self {
             Layout::Leaf(v) if *v == target => {
-                *self = Layout::Split(dir, vec![Layout::Leaf(target), Layout::Leaf(new)]);
+                *self = Layout::Split(
+                    dir,
+                    vec![Layout::Leaf(target), Layout::Leaf(new)],
+                    vec![EVEN, EVEN],
+                );
                 true
             }
             Layout::Leaf(_) => false,
-            Layout::Split(d, children) => {
-                // Same direction as this split: become a sibling, not a nested split.
+            Layout::Split(d, children, weights) => {
+                // Same direction as this split: become a sibling, not a nested
+                // split, sharing the target's space.
                 if *d == dir
                     && let Some(i) = children.iter().position(|c| *c == Layout::Leaf(target))
                 {
+                    let half = weights[i].div_ceil(2).max(1);
+                    weights[i] = (weights[i] - half).max(1);
+                    weights.insert(i + 1, half);
                     children.insert(i + 1, Layout::Leaf(new));
                     return true;
                 }
@@ -94,11 +109,15 @@ impl Layout {
     /// Remove leaf `target`, collapsing splits left with one child. Refuses
     /// (returns false) to remove the last leaf.
     pub fn remove(&mut self, target: usize) -> bool {
-        let Layout::Split(_, children) = self else {
+        let Layout::Split(_, children, weights) = self else {
             return false;
         };
         if let Some(i) = children.iter().position(|c| *c == Layout::Leaf(target)) {
+            // The neighbour that takes over the space gets its weight.
             children.remove(i);
+            let w = weights.remove(i);
+            let heir = i.saturating_sub(1).min(weights.len() - 1);
+            weights[heir] += w;
         } else if !children.iter_mut().any(|c| c.remove(target)) {
             return false;
         }
@@ -119,37 +138,65 @@ impl Layout {
     fn collect_areas(&self, area: Area, out: &mut Vec<(usize, Area)>) {
         match self {
             Layout::Leaf(v) => out.push((*v, area)),
-            Layout::Split(dir, children) => {
-                let n = children.len() as u16;
-                match dir {
-                    SplitDir::Vertical => {
-                        let avail = area.width.saturating_sub(n - 1);
-                        let mut x = area.x;
-                        for (i, c) in children.iter().enumerate() {
-                            let last = i as u16 == n - 1;
-                            let w = if last {
-                                area.right().saturating_sub(x)
-                            } else {
-                                avail / n
-                            };
-                            c.collect_areas(Area::new(x, area.y, w, area.height), out);
-                            x += w + 1;
+            Layout::Split(dir, children, weights) => {
+                let sizes = child_sizes(*dir, area, weights);
+                let mut at = match dir {
+                    SplitDir::Vertical => area.x,
+                    SplitDir::Horizontal => area.y,
+                };
+                for (c, size) in children.iter().zip(sizes) {
+                    match dir {
+                        SplitDir::Vertical => {
+                            c.collect_areas(Area::new(at, area.y, size, area.height), out);
+                            at += size + 1; // separator column
                         }
-                    }
-                    SplitDir::Horizontal => {
-                        let mut y = area.y;
-                        for (i, c) in children.iter().enumerate() {
-                            let last = i as u16 == n - 1;
-                            let h = if last {
-                                area.bottom().saturating_sub(y)
-                            } else {
-                                area.height / n
-                            };
-                            c.collect_areas(Area::new(area.x, y, area.width, h), out);
-                            y += h;
+                        SplitDir::Horizontal => {
+                            c.collect_areas(Area::new(area.x, at, area.width, size), out);
+                            at += size;
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// Grow (or with a negative `delta`, shrink) view `target` by `delta`
+    /// cells along `dir`'s axis, taking the space from its neighbour in the
+    /// nearest split that runs that way. Returns false if there's no such
+    /// split or no room.
+    pub fn resize(&mut self, area: Area, target: usize, dir: SplitDir, delta: i32) -> bool {
+        match self {
+            Layout::Leaf(_) => false,
+            Layout::Split(d, children, weights) => {
+                let sizes = child_sizes(*d, area, weights);
+                let i = children.iter().position(|c| c.leaves().contains(&target));
+                let Some(i) = i else { return false };
+                // Deeper splits first: the innermost one that runs `dir`'s way wins.
+                let child_area = child_area(*d, area, &sizes, i);
+                if children[i].resize(child_area, target, dir, delta) {
+                    return true;
+                }
+                if *d != dir || children.len() < 2 {
+                    return false;
+                }
+                // Grow into the next sibling, or the previous one for the last.
+                let other = if i + 1 < children.len() { i + 1 } else { i - 1 };
+                let min = match dir {
+                    SplitDir::Vertical => MIN_SIZE.0,
+                    SplitDir::Horizontal => MIN_SIZE.1,
+                } as i32;
+                let (mine, theirs) = (sizes[i] as i32, sizes[other] as i32);
+                let delta = delta.clamp(min - mine, theirs - min);
+                if delta == 0 {
+                    return false;
+                }
+                // Weights become cell counts, so the result is exact.
+                for (w, s) in weights.iter_mut().zip(&sizes) {
+                    *w = u32::from(*s).max(1);
+                }
+                weights[i] = (mine + delta) as u32;
+                weights[other] = (theirs - delta) as u32;
+                true
             }
         }
     }
@@ -200,6 +247,35 @@ impl Layout {
     }
 }
 
+/// Cells for each child of a split: proportional to weight, rounding
+/// carried along so they add up exactly. Vertical splits lose one column per
+/// separator.
+fn child_sizes(dir: SplitDir, area: Area, weights: &[u32]) -> Vec<u16> {
+    let n = weights.len() as u64;
+    let avail = u64::from(match dir {
+        SplitDir::Vertical => area.width.saturating_sub(n.saturating_sub(1) as u16),
+        SplitDir::Horizontal => area.height,
+    });
+    let total: u64 = weights.iter().map(|&w| u64::from(w)).sum::<u64>().max(1);
+    let mut cum = 0;
+    weights
+        .iter()
+        .map(|&w| {
+            let start = avail * cum / total;
+            cum += u64::from(w);
+            (avail * cum / total - start) as u16
+        })
+        .collect()
+}
+
+fn child_area(dir: SplitDir, area: Area, sizes: &[u16], i: usize) -> Area {
+    let before: u16 = sizes[..i].iter().sum();
+    match dir {
+        SplitDir::Vertical => Area::new(area.x + before + i as u16, area.y, sizes[i], area.height),
+        SplitDir::Horizontal => Area::new(area.x, area.y + before, area.width, sizes[i]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,7 +289,8 @@ mod tests {
             l,
             Layout::Split(
                 SplitDir::Vertical,
-                vec![Layout::Leaf(0), Layout::Leaf(1), Layout::Leaf(2)]
+                vec![Layout::Leaf(0), Layout::Leaf(1), Layout::Leaf(2)],
+                vec![1000, 500, 500]
             )
         );
         assert!(l.split(1, 3, SplitDir::Horizontal));
@@ -243,5 +320,49 @@ mod tests {
         assert_eq!(l.neighbor(area, 1, Direction::Down, (50, 2)), Some(2));
         assert_eq!(l.neighbor(area, 1, Direction::Up, (50, 2)), None);
         assert_eq!(l.neighbor(area, 0, Direction::Left, (5, 2)), None);
+    }
+
+    #[test]
+    fn resize_moves_space_between_neighbours() {
+        // [0 | (1 over 2)]
+        let mut l = Layout::default();
+        l.split(0, 1, SplitDir::Vertical);
+        l.split(1, 2, SplitDir::Horizontal);
+        let area = Area::new(0, 0, 81, 20);
+        assert!(l.resize(area, 0, SplitDir::Vertical, 5));
+        let areas = l.areas(area);
+        assert_eq!(areas[0].1, Area::new(0, 0, 45, 20));
+        assert_eq!(areas[1].1, Area::new(46, 0, 35, 10));
+        // The right column is last: growing it takes from the left.
+        assert!(l.resize(area, 2, SplitDir::Vertical, 3));
+        assert_eq!(l.areas(area)[0].1.width, 42);
+        // Height: 2 is last in its column, so it grows upward.
+        assert!(l.resize(area, 2, SplitDir::Horizontal, 4));
+        assert_eq!(l.areas(area)[1].1, Area::new(43, 0, 38, 6));
+        // Clamped to the minimum, then nothing more to give.
+        assert!(l.resize(area, 1, SplitDir::Horizontal, -100));
+        assert_eq!(l.areas(area)[1].1.height, 3);
+        assert!(!l.resize(area, 1, SplitDir::Horizontal, -1));
+        // No split runs that way for a lone view.
+        assert!(!Layout::default().resize(area, 0, SplitDir::Vertical, 1));
+        // Proportions survive a terminal resize.
+        let wide = Area::new(0, 0, 161, 20);
+        assert_eq!(l.areas(wide)[0].1.width, 84);
+    }
+
+    #[test]
+    fn closing_gives_space_to_a_neighbour() {
+        let mut l = Layout::default();
+        l.split(0, 1, SplitDir::Vertical);
+        l.split(1, 2, SplitDir::Vertical);
+        l.remove(2);
+        assert_eq!(
+            l,
+            Layout::Split(
+                SplitDir::Vertical,
+                vec![Layout::Leaf(0), Layout::Leaf(1)],
+                vec![1000, 1000]
+            )
+        );
     }
 }
