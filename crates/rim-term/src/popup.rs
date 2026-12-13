@@ -65,24 +65,28 @@ fn styled_lines(popup: &Popup, width: usize) -> Vec<Line<'static>> {
             )));
             continue;
         }
-        if !in_code
-            && popup.kind == PopupKind::Hover
-            && let Some(text) = heading(l)
-        {
-            out.push(Line::from(Span::styled(
-                text.to_string(),
-                theme::popup_heading(),
-            )));
-            continue;
-        }
-        let style = if popup.kind == PopupKind::Menu {
-            theme::popup()
+        if popup.kind == PopupKind::Menu {
+            out.push(Line::from(Span::styled(l.clone(), theme::popup())));
         } else if in_code {
-            theme::popup_code()
+            out.push(Line::from(Span::styled(l.clone(), theme::popup_code())));
         } else {
-            theme::popup()
-        };
-        out.push(Line::from(Span::styled(l.clone(), style)));
+            let (text, style) = match heading(l) {
+                Some(h) => (h, theme::popup_heading()),
+                None => (l.as_str(), theme::popup()),
+            };
+            let spans = links(text)
+                .into_iter()
+                .map(|(s, is_link)| {
+                    let style = if is_link {
+                        theme::popup_link(style)
+                    } else {
+                        style
+                    };
+                    Span::styled(s, style)
+                })
+                .collect::<Vec<_>>();
+            out.push(Line::from(spans));
+        }
     }
     out
 }
@@ -94,31 +98,54 @@ fn heading(line: &str) -> Option<&str> {
     ((1..=6).contains(&level) && (rest.is_empty() || rest.starts_with(' '))).then(|| rest.trim())
 }
 
-/// Lines as displayed (fences dropped, heading marks stripped), for sizing.
-/// Over-counts a `#` line inside a code block, which only makes the box a
-/// little wider.
-fn content_lines(popup: &Popup) -> impl Iterator<Item = &str> {
-    popup
-        .lines
-        .iter()
-        .filter(|l| !l.trim_start().starts_with("```"))
-        .map(move |l| match popup.kind {
-            PopupKind::Hover => heading(l).unwrap_or(l),
-            PopupKind::Menu => l,
-        })
+/// Split Markdown links out of `text`: `[label](url)` and `![alt](url)`
+/// become just the label, flagged as a link. Everything else is kept as is
+/// (including `[Vec]` intra-doc links, which have no URL to drop).
+fn links(text: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let mut plain = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        let parsed = after.find("](").and_then(|close| {
+            let label = &after[..close];
+            let url_len = after[close + 2..].find(')')?;
+            // A `[` inside the label means this `[` wasn't the link's start.
+            (!label.contains('[')).then_some((label, close + 2 + url_len + 1))
+        });
+        let Some((label, len)) = parsed else {
+            plain.push_str(&rest[..=open]);
+            rest = after;
+            continue;
+        };
+        let image = rest[..open].ends_with('!');
+        plain.push_str(&rest[..open - usize::from(image)]);
+        if !plain.is_empty() {
+            out.push((std::mem::take(&mut plain), false));
+        }
+        out.push((label.to_string(), true));
+        rest = &after[len..];
+    }
+    plain.push_str(rest);
+    if !plain.is_empty() || out.is_empty() {
+        out.push((plain, false));
+    }
+    out
+}
+
+/// Widths of the lines as displayed, for sizing the box.
+fn content_widths(popup: &Popup) -> impl Iterator<Item = usize> {
+    styled_lines(popup, 3).into_iter().map(|l| l.width())
 }
 
 fn wrapped_rows(popup: &Popup, width: u16) -> usize {
     let w = width.max(1) as usize;
-    content_lines(popup)
-        .map(|l| l.width().div_ceil(w).max(1))
-        .sum()
+    content_widths(popup).map(|l| l.div_ceil(w).max(1)).sum()
 }
 
 /// Bottom-right corner of the text area, like which-key.
 fn menu_area(text: Rect, popup: &Popup) -> Option<Rect> {
-    let w = content_lines(popup)
-        .map(|l| l.width())
+    let w = content_widths(popup)
         .chain([popup.title.width() + 2])
         .max()? as u16
         + 4;
@@ -141,7 +168,7 @@ fn hover_area(regions: &Regions, editor: &Editor, popup: &Popup) -> Option<Rect>
     let cx = view.text.x + crate::gutter_width(editor, view.buffer) + vcol as u16;
     let cy = view.text.y + view.cursor.line.saturating_sub(view.scroll) as u16;
 
-    let longest = content_lines(popup).map(|l| l.width()).max().unwrap_or(0) as u16;
+    let longest = content_widths(popup).max().unwrap_or(0) as u16;
     let w = (longest + 2)
         .clamp(popup.title.width() as u16 + 6, MAX_HOVER_WIDTH)
         .min(screen.width);
@@ -188,5 +215,54 @@ mod tests {
         assert_eq!(text, ["Docs", "# not a heading in code", "text"]);
         assert_eq!(lines[0].spans[0].style, theme::popup_heading());
         assert_eq!(lines[1].spans[0].style, theme::popup_code());
+    }
+
+    #[test]
+    fn markdown_links() {
+        let l = |s: &str, link| (s.to_string(), link);
+        assert_eq!(
+            links(
+                "Source: [github-workflow.json](https://www.schemastore.org/github-workflow.json)"
+            ),
+            [l("Source: ", false), l("github-workflow.json", true)]
+        );
+        assert_eq!(
+            links("See [`Vec`](https://doc.rust-lang.org/std/vec/struct.Vec.html) and [b](u)."),
+            [
+                l("See ", false),
+                l("`Vec`", true),
+                l(" and ", false),
+                l("b", true),
+                l(".", false)
+            ]
+        );
+        assert_eq!(
+            links("![logo](x.png) hi"),
+            [l("logo", true), l(" hi", false)]
+        );
+        // Not links: intra-doc, unclosed, plain brackets.
+        assert_eq!(
+            links("uses [Vec] and a[0]"),
+            [l("uses [Vec] and a[0]", false)]
+        );
+        assert_eq!(links("[x](unclosed"), [l("[x](unclosed", false)]);
+        assert_eq!(links("[a] [b](u)"), [l("[a] ", false), l("b", true)]);
+        assert_eq!(links(""), [l("", false)]);
+
+        let popup = Popup {
+            title: "x".into(),
+            lines: vec![
+                "#### [Docs](https://x)".into(),
+                "go [here](https://example.com)".into(),
+            ],
+            kind: PopupKind::Hover,
+        };
+        let lines = styled_lines(&popup, 20);
+        assert_eq!(
+            lines.iter().map(|l| l.to_string()).collect::<Vec<_>>(),
+            ["Docs", "go here"]
+        );
+        assert_eq!(lines[1].spans[1].style, theme::popup_link(theme::popup()));
+        assert_eq!(content_widths(&popup).collect::<Vec<_>>(), [4, 7]);
     }
 }

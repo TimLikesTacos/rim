@@ -168,6 +168,11 @@ pub fn popup_heading() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
+/// Link text in hover docs (the URL itself is dropped).
+pub fn popup_link(base: Style) -> Style {
+    base.fg(CYAN).add_modifier(Modifier::UNDERLINED)
+}
+
 pub fn popup_code() -> Style {
     Style::default().bg(BAR_BG).fg(YELLOW)
 }
