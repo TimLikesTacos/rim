@@ -9,6 +9,7 @@ use crate::mode::Mode;
 use crate::tree::FileTree;
 
 mod format;
+mod jumps;
 mod locations;
 mod views;
 use views::RESIZE_HINT;
@@ -228,6 +229,8 @@ pub struct Editor {
     pub locations: Option<crate::location::LocationList>,
     /// First visible row of the location list in the bottom panel.
     pub locations_scroll: usize,
+    /// Where jumps started, for Ctrl-o / Tab.
+    jumps: jumps::JumpList,
 }
 
 impl Editor {
@@ -276,6 +279,7 @@ impl Editor {
             problems_size: None,
             locations: None,
             locations_scroll: 0,
+            jumps: jumps::JumpList::default(),
         }
     }
 
@@ -322,6 +326,7 @@ impl Editor {
     }
 
     pub fn apply(&mut self, action: Action) {
+        let jump_from = self.jump_origin(&action);
         if is_history(&action) {
             self.commit_pending_undo();
             self.exec(action);
@@ -334,6 +339,9 @@ impl Editor {
             } else {
                 self.push_undo(before);
             }
+        }
+        if let Some(from) = jump_from {
+            self.record_jump(from);
         }
         self.scroll_to_cursor();
     }
@@ -521,6 +529,9 @@ impl Editor {
                 }
             }
             Action::PopupClose => self.popup = None,
+            Action::GotoLocation(path, pos) => self.goto_location(&path, pos),
+            Action::JumpBack => self.jump_back(),
+            Action::JumpForward => self.jump_forward(),
             Action::CommandPrefill(text) => {
                 self.set_mode(Mode::Command);
                 self.command_line = text;
@@ -1534,7 +1545,10 @@ fn is_history(action: &Action) -> bool {
         | Action::PopupHalfPage(_)
         | Action::PopupTop
         | Action::PopupBottom
-        | Action::PopupClose => true,
+        | Action::PopupClose
+        | Action::GotoLocation(..)
+        | Action::JumpBack
+        | Action::JumpForward => true,
         Action::Repeat(_, inner) => is_history(inner),
         _ => false,
     }

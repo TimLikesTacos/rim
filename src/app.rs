@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
-    self, Event, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
 };
 use rim_core::{Action, DiagnosticSource, Editor, Mode, Popup, PopupKind, Severity};
 use rim_rust::highlight::Language;
@@ -57,6 +58,8 @@ pub struct App {
     search_rx: Receiver<SearchResult>,
     /// Id of the latest search; results of older ones are dropped.
     search_id: u64,
+    /// The code actions listed in the open code-action menu, and whose.
+    code_action_menu: Option<(Server, Vec<lsp::CodeAction>)>,
 }
 
 impl App {
@@ -80,6 +83,7 @@ impl App {
             search_tx,
             search_rx,
             search_id: 0,
+            code_action_menu: None,
         }
     }
 
@@ -154,6 +158,9 @@ impl App {
     fn on_event(&mut self, ev: Event, terminal: &mut DefaultTerminal) -> Result<bool> {
         match ev {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
+                if self.code_action_key(key) {
+                    return Ok(true);
+                }
                 let popup_keys = self
                     .editor
                     .popup
@@ -379,6 +386,9 @@ impl App {
             Command::Rename(Some(name)) => self.rename(&name),
             Command::Fmt => self.fmt_command(),
             Command::Search(query) => self.start_search(query),
+            Command::Definition => self.definition(),
+            Command::References => self.references(),
+            Command::CodeActions => self.code_actions(),
             Command::Todo(None) => {
                 let n = crate::todo::open_count();
                 self.editor
@@ -648,6 +658,24 @@ impl App {
                 self.lsp_busy.remove(&server);
             }
             LspEvent::Exited => self.lsp_died(server, format!("{} stopped", server.name())),
+            LspEvent::Definition(locations) => self.on_definition(locations),
+            LspEvent::References(locations) if locations.is_empty() => {
+                self.editor.info("no references found")
+            }
+            LspEvent::References(items) => {
+                let name = self.editor.word_under_cursor().unwrap_or_default();
+                self.editor
+                    .apply(Action::ShowLocations(rim_core::LocationList {
+                        title: format!("references to `{name}`"),
+                        items,
+                        selected: 0,
+                    }));
+            }
+            LspEvent::CodeActions(actions) => self.show_code_actions(server, actions),
+            LspEvent::CodeActionEdits(title, files) if files.is_empty() => {
+                self.editor.info(format!("{title}: nothing to change"))
+            }
+            LspEvent::CodeActionEdits(_, files) => self.editor.apply(Action::ApplyEdits(files)),
         }
     }
 
@@ -714,6 +742,123 @@ impl App {
         if let Err(e) = client.rename(&path, pos, new_name) {
             self.lsp_died(server, format!("{}: {e}", server.name()));
         }
+    }
+
+    /// `gd`.
+    fn definition(&mut self) {
+        let Some((client, path, pos)) = self.lsp_for_active("go to definition") else {
+            return;
+        };
+        let server = client.server();
+        if let Err(e) = client.definition(&path, pos) {
+            self.lsp_died(server, format!("{}: {e}", server.name()));
+        }
+    }
+
+    /// One definition: go there. Several (a trait method, a macro): list them.
+    fn on_definition(&mut self, mut items: Vec<rim_core::Location>) {
+        match items.len() {
+            0 => self.editor.error("no definition found"),
+            1 => {
+                let loc = items.remove(0);
+                self.editor.apply(Action::GotoLocation(loc.path, loc.pos));
+            }
+            _ => {
+                let name = self.editor.word_under_cursor().unwrap_or_default();
+                self.editor
+                    .apply(Action::ShowLocations(rim_core::LocationList {
+                        title: format!("definitions of `{name}`"),
+                        items,
+                        selected: 0,
+                    }));
+            }
+        }
+    }
+
+    /// `gr`.
+    fn references(&mut self) {
+        let Some((client, path, pos)) = self.lsp_for_active("references") else {
+            return;
+        };
+        let server = client.server();
+        if let Err(e) = client.references(&path, pos) {
+            self.lsp_died(server, format!("{}: {e}", server.name()));
+        }
+    }
+
+    /// Space a: ask for the code actions at the cursor, passing along the
+    /// diagnostics on the cursor's line so their fixes are offered too.
+    fn code_actions(&mut self) {
+        let line = self.editor.cursor.line;
+        let diagnostics: Vec<rim_core::Diagnostic> = self
+            .editor
+            .buffer_diagnostics()
+            .filter(|d| d.source != DiagnosticSource::Test)
+            .filter(|d| d.start.line <= line && line <= d.end.line)
+            .cloned()
+            .collect();
+        let Some((client, path, pos)) = self.lsp_for_active("code actions") else {
+            return;
+        };
+        let server = client.server();
+        if let Err(e) = client.code_actions(&path, pos, &diagnostics) {
+            self.lsp_died(server, format!("{}: {e}", server.name()));
+        }
+    }
+
+    /// The code-action menu: the first nine, picked by digit.
+    fn show_code_actions(&mut self, server: Server, mut actions: Vec<lsp::CodeAction>) {
+        if actions.is_empty() {
+            self.editor.info("no code actions here");
+            return;
+        }
+        actions.truncate(9);
+        self.editor.popup = Some(Popup {
+            title: CODE_ACTIONS_TITLE.into(),
+            lines: actions
+                .iter()
+                .enumerate()
+                .map(|(i, a)| format!("{}  {}", i + 1, a.title))
+                .collect(),
+            kind: PopupKind::Menu,
+            ..Default::default()
+        });
+        self.code_action_menu = Some((server, actions));
+    }
+
+    /// While the code-action menu is open, a digit runs that action (and is
+    /// used up). Any other key closes the menu and does its usual job.
+    fn code_action_key(&mut self, key: KeyEvent) -> bool {
+        let Some((server, actions)) = self.code_action_menu.take() else {
+            return false;
+        };
+        let menu_open = self
+            .editor
+            .popup
+            .as_ref()
+            .is_some_and(|p| p.title == CODE_ACTIONS_TITLE);
+        let digit = match key.code {
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => c.to_digit(10),
+            _ => None,
+        };
+        let (true, Some(digit)) = (menu_open, digit) else {
+            return false;
+        };
+        self.editor.popup = None;
+        let Some(action) = (digit as usize).checked_sub(1).and_then(|i| actions.get(i)) else {
+            return true;
+        };
+        match self.lsps.get_mut(&server) {
+            Some(Lsp::Running(client)) => {
+                if let Err(e) = client.code_action(action) {
+                    self.lsp_died(server, format!("{}: {e}", server.name()));
+                }
+            }
+            _ => self
+                .editor
+                .error(format!("{} isn't running", server.name())),
+        }
+        true
     }
 
     fn toggle_watch(&mut self) {
@@ -853,6 +998,9 @@ impl App {
         }
     }
 }
+
+/// Title of the code-action menu popup (how its key handling recognises it).
+const CODE_ACTIONS_TITLE: &str = "code actions";
 
 /// The which-key style list shown after Space.
 fn leader_popup() -> Popup {

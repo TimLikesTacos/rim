@@ -59,7 +59,7 @@ impl Editor {
     /// Enter in the panel: jump to the selected location.
     pub(super) fn open_selected_location(&mut self) {
         if let Some(i) = self.locations.as_ref().map(|l| l.selected) {
-            self.goto_location(i);
+            self.goto_location_index(i);
         }
     }
 
@@ -79,11 +79,11 @@ impl Editor {
             (true, true) => (sel + 1) % n,
             (true, false) => (sel + n - 1) % n,
         };
-        self.goto_location(i);
+        self.goto_location_index(i);
     }
 
     /// Select location `i` and put the cursor there (in normal mode).
-    fn goto_location(&mut self, i: usize) {
+    fn goto_location_index(&mut self, i: usize) {
         let Some(list) = &mut self.locations else {
             return;
         };

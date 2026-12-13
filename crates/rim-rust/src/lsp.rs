@@ -1,6 +1,6 @@
 //! A small language-server client: rust-analyzer for Rust, and
 //! yaml-language-server for YAML (CI workflows and the like). Hover, rename,
-//! and for YAML its diagnostics (rust-analyzer's are left out: rim runs cargo
+//! go to definition, references, code actions, and for YAML its diagnostics (rust-analyzer's are left out: rim runs cargo
 //! itself and keeps rustc and clippy distinct).
 //!
 //! Each server runs as a child process speaking JSON-RPC over stdio. A reader
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 
-use rim_core::{Diagnostic, DiagnosticSource, FileEdit, Position, Severity, TextEdit};
+use rim_core::{Diagnostic, DiagnosticSource, FileEdit, Location, Position, Severity, TextEdit};
 use ropey::Rope;
 use serde_json::{Value, json};
 
@@ -122,6 +122,24 @@ pub enum LspEvent {
     Busy(bool),
     /// The server went away.
     Exited,
+    /// Where the symbol under the cursor is defined (several for e.g. a
+    /// trait method), empty if nowhere.
+    Definition(Vec<Location>),
+    /// Every use of the symbol under the cursor, its declaration included.
+    References(Vec<Location>),
+    /// Code actions offered at the cursor (pick one with
+    /// [`Client::code_action`]).
+    CodeActions(Vec<CodeAction>),
+    /// The edits of a picked code action, ready to apply.
+    CodeActionEdits(String, Vec<FileEdit>),
+}
+
+/// A code action (quick fix, refactoring) offered by the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeAction {
+    pub title: String,
+    /// The action as the server sent it (`edit`, `data` for resolving, ...).
+    raw: Value,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +147,10 @@ enum Pending {
     Initialize,
     Hover,
     Rename,
+    Definition,
+    References,
+    CodeActions,
+    ResolveCodeAction,
 }
 
 /// A document the server has open.
@@ -154,6 +176,9 @@ pub struct Client {
     open: HashMap<PathBuf, OpenDoc>,
     /// Active `$/progress` tokens (indexing etc.).
     progress: usize,
+    /// Events produced without asking the server, handed out by the next
+    /// [`Client::poll`].
+    queued: Vec<LspEvent>,
 }
 
 impl Client {
@@ -197,6 +222,7 @@ impl Client {
             utf16: true,
             open: HashMap::new(),
             progress: 0,
+            queued: Vec::new(),
         };
         let params = json!({
             "processId": std::process::id(),
@@ -209,6 +235,19 @@ impl Client {
                     "rename": { "prepareSupport": false },
                     "synchronization": { "didSave": false },
                     "publishDiagnostics": { "relatedInformation": false },
+                    "definition": { "linkSupport": true },
+                    "references": {},
+                    "codeAction": {
+                        // Without literal support servers send bare commands.
+                        "codeActionLiteralSupport": { "codeActionKind": { "valueSet": [
+                            "", "quickfix", "refactor", "refactor.extract",
+                            "refactor.inline", "refactor.rewrite", "source",
+                            "source.organizeImports",
+                        ]}},
+                        "dataSupport": true,
+                        // Edits are computed lazily, when an action is picked.
+                        "resolveSupport": { "properties": ["edit"] },
+                    },
                 },
                 "workspace": {
                     "workspaceEdit": { "documentChanges": true },
@@ -282,9 +321,94 @@ impl Client {
         self.request("textDocument/rename", params, Pending::Rename)
     }
 
+    pub fn definition(&mut self, path: &Path, pos: Position) -> io::Result<()> {
+        let params = self.position_params(path, pos);
+        self.request("textDocument/definition", params, Pending::Definition)
+    }
+
+    pub fn references(&mut self, path: &Path, pos: Position) -> io::Result<()> {
+        let mut params = self.position_params(path, pos);
+        params["context"] = json!({ "includeDeclaration": true });
+        self.request("textDocument/references", params, Pending::References)
+    }
+
+    /// Ask for the code actions at `pos`. `diagnostics` (those under the
+    /// cursor) are passed along, so the server can offer their fixes.
+    pub fn code_actions(
+        &mut self,
+        path: &Path,
+        pos: Position,
+        diagnostics: &[Diagnostic],
+    ) -> io::Result<()> {
+        let mut params = self.position_params(path, pos);
+        let at = params["position"].take();
+        let diagnostics: Vec<Value> = diagnostics
+            .iter()
+            .map(|d| {
+                let start = self.lsp_column(&d.path, d.start);
+                let end = self.lsp_column(&d.path, d.end);
+                json!({
+                    "range": {
+                        "start": { "line": start.line, "character": start.col },
+                        "end": { "line": end.line, "character": end.col },
+                    },
+                    "severity": match d.severity {
+                        Severity::Error => 1,
+                        Severity::Warning => 2,
+                        Severity::Note => 3,
+                        Severity::Help => 4,
+                    },
+                    "source": d.source.label(),
+                    "message": d.message,
+                })
+            })
+            .collect();
+        let params = json!({
+            "textDocument": params["textDocument"].take(),
+            "range": { "start": at, "end": at },
+            "context": { "diagnostics": diagnostics, "triggerKind": 1 },
+        });
+        self.request("textDocument/codeAction", params, Pending::CodeActions)
+    }
+
+    /// Run a code action from [`LspEvent::CodeActions`]: its edits come as
+    /// [`LspEvent::CodeActionEdits`] (straight away, or once the server has
+    /// resolved them), or an error if rim can't apply it.
+    pub fn code_action(&mut self, action: &CodeAction) -> io::Result<()> {
+        if action.raw.get("edit").is_some() || action.raw.get("data").is_none() {
+            let event = self.code_action_event(&action.raw);
+            self.queued.push(event);
+            return Ok(());
+        }
+        self.request(
+            "codeAction/resolve",
+            action.raw.clone(),
+            Pending::ResolveCodeAction,
+        )
+    }
+
+    /// Edits for a (resolved) code action, or why there are none.
+    fn code_action_event(&self, action: &Value) -> LspEvent {
+        let title = action["title"]
+            .as_str()
+            .unwrap_or("code action")
+            .to_string();
+        let Some(edit) = action.get("edit") else {
+            return LspEvent::Error(format!(
+                "\"{title}\" runs a server command, which rim doesn't support"
+            ));
+        };
+        if has_file_operations(edit) {
+            return LspEvent::Error(format!(
+                "\"{title}\" creates, renames or deletes files, which rim doesn't support"
+            ));
+        }
+        LspEvent::CodeActionEdits(title, self.rim_edits(workspace_edit(edit)))
+    }
+
     /// Handle everything the server has sent since the last call.
     pub fn poll(&mut self) -> Vec<LspEvent> {
-        let mut events = Vec::new();
+        let mut events = std::mem::take(&mut self.queued);
         while let Ok(msg) = self.rx.try_recv() {
             self.handle(msg, &mut events);
         }
@@ -351,14 +475,19 @@ impl Client {
                     }
                     Pending::Hover => events.push(LspEvent::Hover(hover_text(result))),
                     Pending::Rename => {
-                        let mut files = workspace_edit(result);
-                        for f in &mut files {
-                            for e in &mut f.edits {
-                                e.start = self.rim_position(&f.path, e.start);
-                                e.end = self.rim_position(&f.path, e.end);
-                            }
-                        }
-                        events.push(LspEvent::Rename(files));
+                        events.push(LspEvent::Rename(self.rim_edits(workspace_edit(result))));
+                    }
+                    Pending::Definition => {
+                        events.push(LspEvent::Definition(self.locations(result)));
+                    }
+                    Pending::References => {
+                        events.push(LspEvent::References(self.locations(result)));
+                    }
+                    Pending::CodeActions => {
+                        events.push(LspEvent::CodeActions(code_actions(result)));
+                    }
+                    Pending::ResolveCodeAction => {
+                        events.push(self.code_action_event(result));
                     }
                 }
             }
@@ -452,6 +581,35 @@ impl Client {
         }
     }
 
+    /// Server edits with rim's char columns.
+    fn rim_edits(&self, mut files: Vec<FileEdit>) -> Vec<FileEdit> {
+        let mut texts = Texts::new(self);
+        for f in &mut files {
+            for e in &mut f.edits {
+                e.start = texts.rim_position(&f.path, e.start);
+                e.end = texts.rim_position(&f.path, e.end);
+            }
+        }
+        files
+    }
+
+    /// The locations in a definition / references result, with rim's
+    /// columns and each line's text.
+    fn locations(&self, result: &Value) -> Vec<Location> {
+        let mut texts = Texts::new(self);
+        lsp_locations(result)
+            .into_iter()
+            .map(|(path, pos)| {
+                let text = texts
+                    .line(&path, pos.line)
+                    .map(|l| l.trim().to_string())
+                    .unwrap_or_default();
+                let pos = texts.rim_position(&path, pos);
+                Location { path, pos, text }
+            })
+            .collect()
+    }
+
     /// A line of the text last sent for `path`, if the server has it open.
     fn line(&self, path: &Path, line: usize) -> Option<ropey::RopeSlice<'_>> {
         let text = &self.open.get(path)?.text;
@@ -483,6 +641,97 @@ impl Drop for Client {
     }
 }
 
+/// File texts for converting columns and showing lines: what the server was
+/// last sent, else the file on disk (each read once).
+struct Texts<'a> {
+    client: &'a Client,
+    disk: HashMap<PathBuf, Option<Rope>>,
+}
+
+impl<'a> Texts<'a> {
+    fn new(client: &'a Client) -> Self {
+        Self {
+            client,
+            disk: HashMap::new(),
+        }
+    }
+
+    fn line(&mut self, path: &Path, line: usize) -> Option<String> {
+        let text = match self.client.open.get(path) {
+            Some(doc) => &doc.text,
+            None => self
+                .disk
+                .entry(path.to_path_buf())
+                .or_insert_with(|| {
+                    std::fs::File::open(path)
+                        .and_then(|f| Rope::from_reader(BufReader::new(f)))
+                        .ok()
+                })
+                .as_ref()?,
+        };
+        (line < text.len_lines()).then(|| {
+            let l = text.line(line).to_string();
+            l.trim_end_matches(['\n', '\r']).to_string()
+        })
+    }
+
+    /// The server's column to rim's char column.
+    fn rim_position(&mut self, path: &Path, pos: Position) -> Position {
+        if !self.client.utf16 {
+            return pos;
+        }
+        match self.line(path, pos.line) {
+            Some(line) => Position::new(pos.line, char_col_of(line.chars(), pos.col)),
+            None => pos,
+        }
+    }
+}
+
+/// Paths and (server) start positions of a `Location`, `Location[]` or
+/// `LocationLink[]` result.
+fn lsp_locations(result: &Value) -> Vec<(PathBuf, Position)> {
+    let one = |v: &Value| {
+        // LocationLink: the name's range, else the whole item's.
+        let (uri, range) = match v.get("targetUri") {
+            Some(uri) => (
+                uri,
+                v.get("targetSelectionRange").unwrap_or(&v["targetRange"]),
+            ),
+            None => (&v["uri"], &v["range"]),
+        };
+        Some((uri_to_path(uri.as_str()?)?, lsp_position(&range["start"])?))
+    };
+    match result {
+        Value::Array(items) => items.iter().filter_map(one).collect(),
+        Value::Object(_) => one(result).into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The enabled actions in a `textDocument/codeAction` result. Bare
+/// commands are kept (picking one says it's unsupported).
+fn code_actions(result: &Value) -> Vec<CodeAction> {
+    result
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| a.get("disabled").is_none())
+        .filter_map(|a| {
+            Some(CodeAction {
+                title: a["title"].as_str()?.to_string(),
+                raw: a.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Whether a WorkspaceEdit creates, renames or deletes files.
+fn has_file_operations(edit: &Value) -> bool {
+    edit.get("documentChanges")
+        .and_then(Value::as_array)
+        .is_some_and(|changes| changes.iter().any(|c| c.get("kind").is_some()))
+}
+
 /// `section` ("yaml", "yaml.format", or "" for everything) out of `settings`.
 fn setting(settings: &Value, section: &str) -> Value {
     section
@@ -501,8 +750,12 @@ fn utf16_col(line: ropey::RopeSlice, col: usize) -> usize {
 /// The char column at `units` UTF-16 code units (rounding down inside a
 /// surrogate pair).
 fn char_col(line: ropey::RopeSlice, units: usize) -> usize {
+    char_col_of(line.chars(), units)
+}
+
+fn char_col_of(chars: impl Iterator<Item = char>, units: usize) -> usize {
     let mut seen = 0;
-    line.chars()
+    chars
         .take_while(|c| {
             seen += c.len_utf16();
             seen <= units
@@ -723,5 +976,155 @@ mod tests {
                 }]
             );
         }
+    }
+
+    /// A client with no server behind it (`cat` stands in), for testing
+    /// result handling. `docs` are open with the given text.
+    fn offline_client(docs: &[(&str, &str)]) -> Client {
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let open = docs
+            .iter()
+            .map(|(path, text)| {
+                let doc = OpenDoc {
+                    lsp_version: 1,
+                    sent: 1,
+                    text: Rope::from_str(text),
+                };
+                (PathBuf::from(path), doc)
+            })
+            .collect();
+        Client {
+            server: Server::RustAnalyzer,
+            child,
+            stdin,
+            rx: mpsc::channel().1,
+            next_id: 0,
+            pending: HashMap::new(),
+            ready: true,
+            utf16: true,
+            open,
+            progress: 0,
+            queued: Vec::new(),
+        }
+    }
+
+    fn range(l: usize, c: usize) -> Value {
+        json!({"start": {"line": l, "character": c}, "end": {"line": l, "character": c + 3}})
+    }
+
+    #[test]
+    fn definition_shapes() {
+        let loc = json!({"uri": "file:///a.rs", "range": range(2, 4)});
+        let want = vec![(PathBuf::from("/a.rs"), Position::new(2, 4))];
+        assert_eq!(lsp_locations(&loc), want);
+        assert_eq!(lsp_locations(&json!([loc])), want);
+        let link = json!([{
+            "targetUri": "file:///a.rs",
+            "targetRange": range(1, 0),
+            "targetSelectionRange": range(2, 4),
+        }, {
+            "targetUri": "file:///b.rs",
+            "targetRange": range(7, 1),
+        }]);
+        assert_eq!(
+            lsp_locations(&link),
+            vec![
+                (PathBuf::from("/a.rs"), Position::new(2, 4)),
+                (PathBuf::from("/b.rs"), Position::new(7, 1)),
+            ]
+        );
+        assert!(lsp_locations(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn references_become_locations() {
+        let dir = std::env::temp_dir().join(format!("rim-lsp-refs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let on_disk = dir.join("b.rs");
+        std::fs::write(&on_disk, "fn b() {\r\n    let é😀 = parse();\r\n}\r\n").unwrap();
+
+        let client = offline_client(&[("/a.rs", "use x::parse;\n  let s = \"😀\"; parse()\n")]);
+        let result = json!([
+            {"uri": "file:///a.rs", "range": range(0, 7)},
+            // After 😀 (two UTF-16 units): char col 13, not 14.
+            {"uri": "file:///a.rs", "range": range(1, 14)},
+            {"uri": path_to_uri(&on_disk), "range": range(1, 15)},
+            {"uri": "file:///gone.rs", "range": range(3, 2)},
+        ]);
+        let locs = client.locations(&result);
+        let got: Vec<_> = locs
+            .iter()
+            .map(|l| {
+                (
+                    l.path.to_string_lossy().into_owned(),
+                    l.pos,
+                    l.text.as_str(),
+                )
+            })
+            .collect();
+        let disk = on_disk.to_string_lossy().into_owned();
+        assert_eq!(
+            got,
+            vec![
+                ("/a.rs".into(), Position::new(0, 7), "use x::parse;"),
+                (
+                    "/a.rs".into(),
+                    Position::new(1, 13),
+                    "let s = \"😀\"; parse()"
+                ),
+                (disk, Position::new(1, 14), "let é😀 = parse();"),
+                ("/gone.rs".into(), Position::new(3, 2), ""),
+            ]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn code_action_parsing() {
+        let result = json!([
+            {"title": "Add missing match arms", "kind": "quickfix", "data": {"id": 1}},
+            {"title": "Organize imports", "command": "rust-analyzer.organize"},
+            {"title": "Can't here", "disabled": {"reason": "no"}},
+            {"title": "Inline", "edit": {"changes": {"file:///a.rs": [
+                {"range": range(1, 4), "newText": "x"}
+            ]}}},
+        ]);
+        let actions = code_actions(&result);
+        let titles: Vec<_> = actions.iter().map(|a| a.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["Add missing match arms", "Organize imports", "Inline"]
+        );
+
+        let mut client = offline_client(&[("/a.rs", "x\nlet 😀abc = 1;\n")]);
+        // Has edits: applied straight away, columns converted.
+        client.code_action(&actions[2]).unwrap();
+        let LspEvent::CodeActionEdits(title, files) = &client.poll()[0] else {
+            panic!()
+        };
+        assert_eq!(title, "Inline");
+        assert_eq!(files[0].edits[0].start, Position::new(1, 4));
+        // Bare command: unsupported.
+        client.code_action(&actions[1]).unwrap();
+        assert!(matches!(&client.poll()[0], LspEvent::Error(e) if e.contains("command")));
+        // Needs resolving: a request goes out.
+        client.code_action(&actions[0]).unwrap();
+        assert!(client.poll().is_empty());
+        assert_eq!(
+            client.pending.values().collect::<Vec<_>>(),
+            [&Pending::ResolveCodeAction]
+        );
+        // The resolved action creates a file: refused.
+        let creates = json!({"title": "Move to file", "edit": {"documentChanges": [
+            {"kind": "create", "uri": "file:///m.rs"},
+        ]}});
+        assert!(
+            matches!(client.code_action_event(&creates), LspEvent::Error(e) if e.contains("files"))
+        );
     }
 }
