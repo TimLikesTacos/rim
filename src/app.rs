@@ -7,9 +7,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::event::{
+    self, Event, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
+};
 use rim_core::{Action, DiagnosticSource, Editor, Mode, Popup, PopupKind, Severity};
 use rim_rust::{CheckKind, CheckResult, Highlighter};
+use rim_term::Hit;
 
 use crate::commands::{self, Command};
 use crate::keymap::{Keymap, Outcome};
@@ -60,7 +63,8 @@ impl App {
             let screen = ratatui::layout::Rect::new(0, 0, size.width, size.height);
             let regions = rim_term::regions(screen, &self.editor);
             self.editor.set_text_area(rim_term::to_area(regions.text));
-            self.editor.sidebar_height = regions.tree.map_or(1, |t| t.height as usize);
+            // While hidden, the tree would be as tall as the text area.
+            self.editor.sidebar_height = regions.tree.unwrap_or(regions.text).height as usize;
             self.editor.problems.height = rim_term::problems_rows(size.height, &self.editor);
             self.editor.scroll_to_cursor();
             self.refresh_highlights();
@@ -91,9 +95,75 @@ impl App {
                             self.editor.popup = Some(leader_popup());
                         }
                     }
+                    Event::Mouse(m) => {
+                        let size = terminal.size()?;
+                        let screen = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+                        self.on_mouse(m, screen);
+                    }
                     _ => {}
                 }
             }
+        }
+    }
+
+    /// Click to focus / place the cursor / open, drag to select, wheel to scroll.
+    fn on_mouse(&mut self, m: MouseEvent, screen: ratatui::layout::Rect) {
+        use Action::*;
+        let hit = rim_term::hit_test(screen, &self.editor, m.column, m.row);
+        let actions = match (m.kind, hit) {
+            (MouseEventKind::Down(MouseButton::Left), hit) => {
+                self.editor.popup = None;
+                match hit {
+                    Hit::Tree(i) => vec![SetMode(Mode::Tree), TreeSelect(i), TreeOpen],
+                    Hit::Finder(i) => vec![FindSelect(i), FindOpen],
+                    Hit::Sidebar if self.editor.mode != Mode::Find => vec![SetMode(Mode::Tree)],
+                    Hit::Problem(i) => {
+                        vec![SetMode(Mode::Problems), ProblemsSelect(i), ProblemsOpen]
+                    }
+                    Hit::ProblemsPanel => vec![SetMode(Mode::Problems)],
+                    Hit::ViewHeader(v) => vec![FocusView(v)],
+                    Hit::Text { view, pos } => {
+                        // A click ends a selection; dragging starts a new one.
+                        let mut acts = vec![FocusView(view)];
+                        if self.editor.mode.is_visual() {
+                            acts.push(SetMode(Mode::Normal));
+                        }
+                        acts.push(SetCursor(pos));
+                        acts
+                    }
+                    _ => vec![],
+                }
+            }
+            (MouseEventKind::Drag(MouseButton::Left), Hit::Text { view, pos })
+                if view == self.editor.active_view =>
+            {
+                let mut acts = vec![];
+                if !self.editor.mode.is_visual() && self.editor.mode != Mode::Insert {
+                    acts.push(SetMode(Mode::Visual));
+                }
+                acts.push(SetCursor(pos));
+                acts
+            }
+            (MouseEventKind::ScrollDown | MouseEventKind::ScrollUp, hit) => {
+                let n = if m.kind == MouseEventKind::ScrollDown {
+                    3
+                } else {
+                    -3
+                };
+                match hit {
+                    Hit::Tree(_) | Hit::Sidebar => vec![TreeMove(n)],
+                    Hit::Finder(_) => vec![FindMove(n)],
+                    Hit::Problem(_) | Hit::ProblemsPanel => vec![ProblemsMove(n)],
+                    Hit::Text { view, .. } | Hit::ViewHeader(view) => {
+                        vec![FocusView(view), ScrollView(n)]
+                    }
+                    Hit::Nothing => vec![],
+                }
+            }
+            _ => vec![],
+        };
+        for a in actions {
+            self.editor.apply(a);
         }
     }
 

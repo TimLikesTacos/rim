@@ -153,6 +153,8 @@ impl Finder {
         } else if self.selected >= self.scroll + h {
             self.scroll = self.selected + 1 - h;
         }
+        // Never leave empty rows at the bottom when everything could fit.
+        self.scroll = self.scroll.min(self.matches.len().saturating_sub(h));
     }
 }
 
@@ -330,6 +332,8 @@ impl FileTree {
         } else if self.selected >= self.scroll + h {
             self.scroll = self.selected + 1 - h;
         }
+        // Never leave empty rows at the bottom when everything could fit.
+        self.scroll = self.scroll.min(self.entries.len().saturating_sub(h));
     }
 
     /// Index one past the last descendant of entry `i`.

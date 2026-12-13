@@ -1,6 +1,7 @@
 //! rim-term: draws an `Editor` with ratatui. Read-only over editor state.
 
 mod diagnostics;
+mod hit;
 mod popup;
 mod problems;
 mod status;
@@ -11,6 +12,7 @@ mod tree;
 use ratatui::DefaultTerminal;
 use ratatui::Frame;
 use ratatui::crossterm::cursor::SetCursorStyle;
+use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
@@ -19,15 +21,28 @@ use std::collections::HashMap;
 
 use rim_core::{Area, Buffer, Diagnostic, Editor, HighlightSpan, Mode, Position, ViewInfo};
 
+pub use hit::{Hit, hit_test};
 pub use text::{hscroll, visual_col};
 
 /// Enter raw mode + alternate screen. Installs a panic hook that restores the terminal.
+/// Also turns on mouse reporting, and makes sure a panic turns it off again.
 pub fn init() -> DefaultTerminal {
-    ratatui::init()
+    let terminal = ratatui::init();
+    let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(std::io::stdout(), DisableMouseCapture);
+        previous(info);
+    }));
+    terminal
 }
 
 pub fn restore() {
-    let _ = execute!(std::io::stdout(), SetCursorStyle::DefaultUserShape);
+    let _ = execute!(
+        std::io::stdout(),
+        DisableMouseCapture,
+        SetCursorStyle::DefaultUserShape
+    );
     ratatui::restore();
 }
 
@@ -581,5 +596,70 @@ mod tests {
         // Cursor is in the active (right, new) view.
         let (x, y) = t.get_cursor_position().map(|p| (p.x, p.y)).unwrap();
         assert!(x > 20 && y == 1, "cursor at {x},{y}");
+    }
+
+    #[test]
+    fn mouse_hit_test() {
+        use rim_core::{Action, FileTree, SplitDir, TreeEntry};
+        let mut e = editor("fn main() {}\n\tlet x = 1;");
+        e.tree = FileTree::new("/p".into());
+        e.tree.entries = vec![TreeEntry {
+            path: "/p/a.rs".into(),
+            depth: 0,
+            is_dir: false,
+            expanded: false,
+        }];
+        e.tree.visible = true;
+        let screen = Rect::new(0, 0, 60, 10);
+        // Sidebar is 20 wide: row 0 is the entry, row 1 is empty space.
+        assert_eq!(hit_test(screen, &e, 3, 0), Hit::Tree(0));
+        assert_eq!(hit_test(screen, &e, 3, 1), Hit::Sidebar);
+        // Text starts after the 20-col sidebar and a 5-col gutter.
+        assert_eq!(
+            hit_test(screen, &e, 25 + 3, 0),
+            Hit::Text {
+                view: 0,
+                pos: Position::new(0, 3)
+            }
+        );
+        // The tab is 4 cells wide: cells 0..4 are the tab, 4 is 'l'.
+        assert_eq!(
+            hit_test(screen, &e, 25 + 2, 1),
+            Hit::Text {
+                view: 0,
+                pos: Position::new(1, 0)
+            }
+        );
+        assert_eq!(
+            hit_test(screen, &e, 25 + 4, 1),
+            Hit::Text {
+                view: 0,
+                pos: Position::new(1, 1)
+            }
+        );
+        // Gutter and past the end of the file.
+        assert_eq!(
+            hit_test(screen, &e, 21, 5),
+            Hit::Text {
+                view: 0,
+                pos: Position::new(1, 0)
+            }
+        );
+        assert_eq!(
+            hit_test(screen, &e, 59, 0),
+            Hit::Text {
+                view: 0,
+                pos: Position::new(0, 12)
+            }
+        );
+        // Status line.
+        assert_eq!(hit_test(screen, &e, 30, 8), Hit::Nothing);
+
+        e.apply(Action::Split(SplitDir::Horizontal));
+        assert_eq!(hit_test(screen, &e, 30, 0), Hit::ViewHeader(0));
+        assert!(matches!(
+            hit_test(screen, &e, 30, 5),
+            Hit::ViewHeader(1) | Hit::Text { view: 1, .. }
+        ));
     }
 }

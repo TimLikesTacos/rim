@@ -37,6 +37,20 @@ pub fn visual_col(line: &str, col: usize, tab: usize) -> usize {
         .fold(0, |v, c| v + char_width(c, v, tab))
 }
 
+/// Char index at screen column `vcol` (inverse of [`visual_col`]); a column
+/// inside a wide char or tab maps to that char, past the end to the end.
+pub fn col_at_visual(line: &str, vcol: usize, tab: usize) -> usize {
+    let mut v = 0;
+    for (i, c) in line.chars().enumerate() {
+        let w = char_width(c, v, tab);
+        if vcol < v + w.max(1) {
+            return i;
+        }
+        v += w;
+    }
+    line.chars().count()
+}
+
 /// Horizontal scroll offset, computed statelessly from the cursor: the
 /// minimum shift that keeps the cursor's cell(s) inside `width` columns.
 pub fn hscroll(line: &str, cursor_col: usize, tab: usize, width: usize) -> usize {

@@ -154,6 +154,9 @@ impl Editor {
 
     /// Make view `v` the active one.
     pub(super) fn focus_view(&mut self, v: usize) {
+        if self.mode == Mode::Find {
+            self.end_find();
+        }
         if v == self.active_view || !self.layout.leaves().contains(&v) {
             if matches!(self.mode, Mode::Tree | Mode::Problems | Mode::Find) {
                 self.set_mode(Mode::Normal);
