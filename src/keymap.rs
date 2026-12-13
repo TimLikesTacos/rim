@@ -54,6 +54,7 @@ pub const LEADER_KEYS: &[(char, &str)] = &[
     ('t', "run tests"),
     ('w', "watch on/off"),
     ('s', "save all"),
+    ('?', "all keys and commands"),
 ];
 
 impl Keymap {
@@ -410,6 +411,7 @@ impl Keymap {
             't' => Outcome::Submit("test".into()),
             'w' => Outcome::Submit("watch".into()),
             's' => Outcome::Submit("wa".into()),
+            '?' => Outcome::Submit("keys".into()),
             _ => Outcome::None,
         }
     }
@@ -423,6 +425,7 @@ impl Keymap {
             'c' | 's' => one(VisualChange),
             'v' => one(SetMode(Mode::Visual)),
             'V' => one(SetMode(Mode::VisualLine)),
+            ':' => one(VisualCommandLine),
             _ => Outcome::None,
         }
     }

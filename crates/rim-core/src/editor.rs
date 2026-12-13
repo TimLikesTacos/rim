@@ -11,6 +11,7 @@ use crate::tree::FileTree;
 mod format;
 mod jumps;
 mod locations;
+mod substitute;
 mod views;
 use views::RESIZE_HINT;
 pub use views::ViewInfo;
@@ -535,6 +536,12 @@ impl Editor {
             Action::CommandPrefill(text) => {
                 self.set_mode(Mode::Command);
                 self.command_line = text;
+            }
+            Action::Substitute(s) => self.substitute(&s),
+            Action::VisualCommandLine => {
+                let (a, b) = ordered(self.visual_anchor, self.cursor);
+                self.set_mode(Mode::Command);
+                self.command_line = format!("{},{}", a.line + 1, b.line + 1);
             }
             Action::OpenFile(p) => self.open_file(&p),
             Action::AlternateFile => match self.hidden.pop() {
@@ -1537,6 +1544,7 @@ fn is_history(action: &Action) -> bool {
         | Action::ResizeStart
         | Action::Resize(_)
         | Action::ShowLocations(_)
+        | Action::VisualCommandLine
         | Action::LocationNext
         | Action::LocationPrev
         | Action::CloseLocations

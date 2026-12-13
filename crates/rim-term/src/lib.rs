@@ -616,6 +616,7 @@ mod tests {
             path: "/p/src/main.rs".into(),
             pos: Position::new(line, 4),
             text: text.into(),
+            highlight: Some(4..7),
         };
         e.apply(Action::ShowLocations(LocationList {
             title: "search: foo".into(),
@@ -635,6 +636,7 @@ mod tests {
         assert_eq!(row(&t, 7).trim_end(), " src/main.rs:1:5  let foo = 1;");
         assert_eq!(row(&t, 8).trim_end(), " src/main.rs:10:5  foo();");
         assert_eq!(row(&t, 9).trim_end(), " src/main.rs:21:5  x");
+        assert!(row(&t, 10).starts_with(" RESULTS "), "{}", row(&t, 10));
         let buf = t.backend().buffer();
         let sel = theme::tree_selected_focused().bg;
         assert_eq!(Some(buf[(3, 9)].bg), sel);
@@ -647,6 +649,7 @@ mod tests {
         e.apply(Action::CloseLocations);
         let t = render(&e, &[], 50, 12);
         assert!(row(&t, 6).starts_with(" PROBLEMS (0)"), "{}", row(&t, 6));
+        assert!(row(&t, 10).starts_with(" PROBLEMS "), "{}", row(&t, 10));
     }
 
     #[test]

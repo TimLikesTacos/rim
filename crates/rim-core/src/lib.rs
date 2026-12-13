@@ -11,6 +11,7 @@ pub mod highlight;
 pub mod layout;
 pub mod location;
 pub mod mode;
+pub mod substitute;
 pub mod textedit;
 pub mod tree;
 

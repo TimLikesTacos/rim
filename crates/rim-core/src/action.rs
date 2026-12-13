@@ -215,6 +215,13 @@ pub enum Action {
     PopupBottom,
     PopupClose,
 
+    // --- Command line: substitution ---
+    /// `:s/old/new/` over a range of lines (one undo step).
+    Substitute(crate::substitute::Substitute),
+    /// `:` in visual mode: leave it and open the command line with the
+    /// selected lines as the range (`12,20`).
+    VisualCommandLine,
+
     // --- LSP navigation ---
     /// Open a file (if needed) and put the cursor somewhere: go to
     /// definition. Recorded in the jump list.

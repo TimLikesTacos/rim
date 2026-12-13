@@ -31,11 +31,21 @@ pub enum Command {
     Fmt,
     /// Search the project for literal text (smart-case).
     Search(String),
+    /// The cheat sheet of keys and commands, optionally filtered.
+    Keys(Option<String>),
 }
 
 pub fn parse(input: &str) -> Result<Vec<Command>, String> {
     use Command::Edit;
     let input = input.trim();
+    // `:/text`: search this file, like `/`.
+    if let Some(pattern) = input.strip_prefix('/') {
+        return Ok(vec![Edit(Action::Search(pattern.to_string()))]);
+    }
+    // `:[range]s/old/new/[flags]`, sed style.
+    if let Some(sub) = rim_core::substitute::parse(input) {
+        return Ok(vec![Edit(Action::Substitute(sub?))]);
+    }
     let (name, arg) = match input.split_once(char::is_whitespace) {
         Some((n, a)) => (n, Some(a.trim())),
         None => (input, None),
@@ -78,6 +88,9 @@ pub fn parse(input: &str) -> Result<Vec<Command>, String> {
         )],
         "problems" => vec![Edit(Action::ToggleProblems)],
         "fmt" => vec![Command::Fmt],
+        "keys" | "help" => vec![Command::Keys(
+            arg.filter(|a| !a.is_empty()).map(String::from),
+        )],
         "search" => match arg.filter(|a| !a.is_empty()) {
             Some(q) => vec![Command::Search(q.to_string())],
             None => return Err("usage: :search <text>".into()),
@@ -120,5 +133,19 @@ mod tests {
             vec![Command::Edit(Action::Move(rim_core::Motion::GotoLine(11)))]
         );
         assert_eq!(parse("refs").unwrap(), vec![Command::References]);
+        assert_eq!(
+            parse("/foo bar").unwrap(),
+            vec![Command::Edit(Action::Search("foo bar".into()))]
+        );
+        assert!(matches!(
+            parse("%s/a/b/g").unwrap()[..],
+            [Command::Edit(Action::Substitute(_))]
+        ));
+        assert!(parse("s/a/b/z").is_err());
+        // Commands starting with `s` are still commands.
+        assert_eq!(
+            parse("sp").unwrap(),
+            vec![Command::Edit(Action::Split(rim_core::SplitDir::Horizontal))]
+        );
     }
 }

@@ -141,6 +141,7 @@ mod tests {
             path: path.to_path_buf(),
             pos: Position::new(line, col),
             text: "foo".into(),
+            highlight: None,
         }
     }
 

@@ -600,12 +600,15 @@ impl Client {
         lsp_locations(result)
             .into_iter()
             .map(|(path, pos)| {
-                let text = texts
-                    .line(&path, pos.line)
-                    .map(|l| l.trim().to_string())
-                    .unwrap_or_default();
+                let line = texts.line(&path, pos.line).unwrap_or_default();
                 let pos = texts.rim_position(&path, pos);
-                Location { path, pos, text }
+                // Highlight the identifier the location points at.
+                let len = line
+                    .chars()
+                    .skip(pos.col)
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .count();
+                Location::on_line(path, pos, &line, len)
             })
             .collect()
     }

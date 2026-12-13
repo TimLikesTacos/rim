@@ -385,6 +385,13 @@ impl App {
             },
             Command::Rename(Some(name)) => self.rename(&name),
             Command::Fmt => self.fmt_command(),
+            Command::Keys(filter) => match crate::help::cheat_sheet(filter.as_deref()) {
+                Some(p) => self.editor.popup = Some(p),
+                None => self.editor.error(format!(
+                    "no key or command matches '{}'",
+                    filter.unwrap_or_default()
+                )),
+            },
             Command::Search(query) => self.start_search(query),
             Command::Definition => self.definition(),
             Command::References => self.references(),

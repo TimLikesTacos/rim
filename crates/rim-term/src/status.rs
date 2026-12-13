@@ -5,7 +5,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use rim_core::{DiagnosticSource, Editor, MessageKind, Severity};
+use rim_core::{DiagnosticSource, Editor, MessageKind, Mode, Severity};
 use unicode_width::UnicodeWidthStr;
 
 use crate::text::truncate;
@@ -94,11 +94,14 @@ pub fn draw_status(frame: &mut Frame, area: Rect, editor: &Editor, spinner: char
         .map_or_else(|| "[scratch]".into(), |n| n.to_string_lossy().into_owned());
     let dirty = if editor.buffer.is_dirty() { " [+]" } else { "" };
 
+    // The bottom panel shows a location list (search results, references)
+    // in place of the problems: name it after what's on screen.
+    let mode = match editor.mode {
+        Mode::Problems if editor.locations.is_some() => "RESULTS",
+        m => m.label(),
+    };
     let mut left = vec![
-        Span::styled(
-            format!(" {} ", editor.mode.label()),
-            theme::status_mode(editor.mode),
-        ),
+        Span::styled(format!(" {mode} "), theme::status_mode(editor.mode)),
         Span::styled(format!(" {name}{dirty}"), bar),
     ];
     if let Some(branch) = &editor.git_branch {

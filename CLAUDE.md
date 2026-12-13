@@ -33,6 +33,8 @@ Highlights are recomputed when `Buffer::version()` changes.
 - Toolchain: latest stable Rust (1.100 as of 2026-12). No MSRV to support, so keep dependencies current; edition 2024 features like let-chains are fine.
 - Keep `cargo clippy --workspace --all-targets` warning-free and `cargo test --workspace` green.
 - Shared types in `rim-core` are contracts: prefer additive changes (new fields/variants) over renames.
+- Adding or changing a key or `:` command? Update the cheat sheet in `src/help.rs`
+  (`Space ?` / `:keys`); it's kept by hand next to the keymap.
 
 ## Dev workflow
 - **`TODO.md` is the user's task queue.** They add items from inside rim with

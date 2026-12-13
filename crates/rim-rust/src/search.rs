@@ -95,11 +95,16 @@ pub fn search(root: &Path, query: &str, open: &[(PathBuf, String)], cap: usize) 
                 list.title = format!("search: {query} (first {cap})");
                 return list;
             }
-            list.items.push(Location {
-                path: path.clone(),
-                pos: Position::new(line, col),
+            let mut loc = Location::on_line(
+                path.clone(),
+                Position::new(line, col),
                 text,
-            });
+                matcher.needle.chars().count(),
+            );
+            if loc.text.chars().count() > MAX_TEXT_CHARS {
+                loc.text = loc.text.chars().take(MAX_TEXT_CHARS).collect();
+            }
+            list.items.push(loc);
         }
     }
     list
@@ -138,8 +143,8 @@ impl Matcher {
         }
     }
 
-    /// (line, char col of the first match, trimmed line text) per matching line.
-    fn find_lines(&self, text: &str) -> Vec<(usize, usize, String)> {
+    /// (line, char col of the first match, the line's text) per matching line.
+    fn find_lines<'t>(&self, text: &'t str) -> Vec<(usize, usize, &'t str)> {
         let mut out = Vec::new();
         // Folding is char-for-char, so char columns stay the same.
         let folded;
@@ -155,9 +160,7 @@ impl Matcher {
         for (i, (line, orig)) in haystack.lines().zip(text.lines()).enumerate() {
             if let Some(b) = line.find(&self.needle) {
                 let col = line[..b].chars().count();
-                let trimmed = orig.trim();
-                let shown: String = trimmed.chars().take(MAX_TEXT_CHARS).collect();
-                out.push((i, col, shown));
+                out.push((i, col, orig));
             }
         }
         out
@@ -259,6 +262,6 @@ mod tests {
     #[test]
     fn columns_count_chars() {
         let m = Matcher::new("x");
-        assert_eq!(m.find_lines("日本 x"), vec![(0, 3, "日本 x".to_string())]);
+        assert_eq!(m.find_lines("日本 x"), vec![(0, 3, "日本 x")]);
     }
 }

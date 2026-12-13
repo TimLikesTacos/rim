@@ -70,9 +70,56 @@ fn row(editor: &Editor, loc: &Location, width: usize) -> Line<'static> {
         width.saturating_sub(location.width()),
     );
     let used = location.width() + text.width();
-    Line::from(vec![
-        Span::styled(location, theme::problems_path()),
-        Span::styled(text, theme::problems_message()),
-        Span::raw(" ".repeat(width.saturating_sub(used))),
-    ])
+    let mut spans = vec![Span::styled(location, theme::problems_path())];
+    // `text` is "  " + loc.text, possibly cut short: split around the match.
+    let chars: Vec<char> = text.chars().collect();
+    let (start, end) = match &loc.highlight {
+        Some(r) => ((r.start + 2).min(chars.len()), (r.end + 2).min(chars.len())),
+        None => (chars.len(), chars.len()),
+    };
+    let piece = |a: usize, b: usize| chars[a..b].iter().collect::<String>();
+    spans.push(Span::styled(piece(0, start), theme::problems_message()));
+    if start < end {
+        spans.push(Span::styled(piece(start, end), theme::location_match()));
+    }
+    spans.push(Span::styled(
+        piece(end, chars.len()),
+        theme::problems_message(),
+    ));
+    spans.push(Span::raw(" ".repeat(width.saturating_sub(used))));
+    Line::from(spans)
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::style::Style;
+    use rim_core::{Buffer, Config, Position};
+
+    use super::*;
+
+    #[test]
+    fn row_highlights_the_match() {
+        let mut e = Editor::new(Buffer::from_text(""), Config::default());
+        e.tree = rim_core::FileTree::new("/p".into());
+        let loc = Location::on_line("/p/a.rs".into(), Position::new(0, 8), "    let foo = 1;", 3);
+        let line = row(&e, &loc, 60);
+        let styled: Vec<(String, Style)> = line
+            .spans
+            .iter()
+            .map(|s| (s.content.to_string(), s.style))
+            .collect();
+        assert_eq!(styled[0].0, " a.rs:1:9");
+        assert_eq!(styled[1].0, "  let ");
+        assert_eq!(styled[2], ("foo".to_string(), theme::location_match()));
+        assert_eq!(styled[3].0, " = 1;");
+
+        // Cut short before the match: no highlight span, nothing panics.
+        let narrow = row(&e, &loc, 14);
+        assert!(
+            narrow
+                .spans
+                .iter()
+                .all(|s| s.style != theme::location_match())
+        );
+    }
 }
