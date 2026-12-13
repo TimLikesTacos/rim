@@ -103,7 +103,12 @@ pub enum Action {
     // --- files / lifecycle ---
     Save,
     SaveAs(std::path::PathBuf),
+    /// Close the split, or quit rim if it's the last one.
     Quit {
+        force: bool,
+    },
+    /// Quit rim, whatever the splits.
+    QuitAll {
         force: bool,
     },
     /// Save every modified open file (`:wa`).
@@ -146,4 +151,23 @@ pub enum Action {
     ProblemsLast,
     /// Jump to the selected problem's file and position.
     ProblemsOpen,
+    /// Select a row by index (mouse clicks).
+    ProblemsSelect(usize),
+    TreeSelect(usize),
+    FindSelect(usize),
+
+    // --- splits ---
+    /// Split the active view; the new one shows the same file and gets focus.
+    Split(crate::layout::SplitDir),
+    /// Close the active view (the file stays open).
+    CloseView,
+    FocusView(usize),
+    /// Ctrl-arrows: the neighbouring view (or tree / problems panel).
+    FocusDirection(crate::layout::Direction),
+    /// Scroll the active view (mouse wheel), keeping the cursor visible.
+    ScrollView(isize),
+    /// Put the cursor somewhere (mouse click).
+    SetCursor(crate::buffer::Position),
+    /// Open the `:` line with some text already typed.
+    CommandPrefill(String),
 }

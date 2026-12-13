@@ -4,8 +4,12 @@ use crate::action::{Action, Motion};
 use crate::buffer::{Buffer, Position};
 use crate::config::Config;
 use crate::diagnostic::{Diagnostic, DiagnosticSource, Severity, TestSummary};
+use crate::layout::{Area, Layout};
 use crate::mode::Mode;
 use crate::tree::FileTree;
+
+mod views;
+pub use views::ViewInfo;
 
 /// One indent level. Rust-only editor, so this is hardcoded (rustfmt default).
 const INDENT: &str = "    ";
@@ -58,6 +62,22 @@ enum Op {
     Yank,
 }
 
+/// A floating box over the text. Any key closes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Popup {
+    pub title: String,
+    pub lines: Vec<String>,
+    pub kind: PopupKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupKind {
+    /// Key hints (leader menu), bottom-right corner.
+    Menu,
+    /// Docs for the symbol under the cursor, next to the cursor.
+    Hover,
+}
+
 /// The problems panel at the bottom. Its contents are
 /// [`Editor::problems_list`]; this is just view state.
 #[derive(Debug, Default)]
@@ -89,6 +109,8 @@ impl ProblemsPanel {
 /// with one of these when switching files.
 #[derive(Debug)]
 struct Document {
+    /// Stable id; views refer to documents by it.
+    id: usize,
     buffer: Buffer,
     cursor: Position,
     desired_col: usize,
@@ -98,8 +120,9 @@ struct Document {
 }
 
 impl Document {
-    fn new(buffer: Buffer) -> Self {
+    fn new(buffer: Buffer, id: usize) -> Self {
         Self {
+            id,
             buffer,
             cursor: Position::default(),
             desired_col: 0,
@@ -154,6 +177,20 @@ pub struct Editor {
     pub test_summary: Option<TestSummary>,
     /// Re-running check/clippy/test whenever project files change.
     pub watching: bool,
+    /// Id of the active document (the one in `buffer`).
+    pub doc_id: usize,
+    next_doc_id: usize,
+    /// Saved state per view id (the active view's entry is stale).
+    views: Vec<views::ViewSlot>,
+    /// How views are split on screen.
+    pub layout: Layout,
+    pub active_view: usize,
+    /// Screen area for all views, set by the UI each frame.
+    text_area: Area,
+    /// Rows the file tree sidebar has, set by the UI each frame.
+    pub sidebar_height: usize,
+    /// Floating box (leader menu, hover docs), if one is open.
+    pub popup: Option<Popup>,
 }
 
 impl Editor {
@@ -183,6 +220,19 @@ impl Editor {
             problems: ProblemsPanel::default(),
             test_summary: None,
             watching: false,
+            doc_id: 0,
+            next_doc_id: 1,
+            views: vec![views::ViewSlot {
+                doc_id: 0,
+                cursor: Position::default(),
+                desired_col: 0,
+                scroll: 0,
+            }],
+            layout: Layout::default(),
+            active_view: 0,
+            text_area: Area::new(0, 0, 80, 24),
+            sidebar_height: 1,
+            popup: None,
         }
     }
 
@@ -339,7 +389,9 @@ impl Editor {
 
             Action::Save => self.save(None),
             Action::SaveAs(p) => self.save(Some(p)),
-            Action::Quit { force } => {
+            // `:q` closes the split; the last one quits rim.
+            Action::Quit { force } if self.view_count() > 1 && !force => self.close_view(),
+            Action::Quit { force } | Action::QuitAll { force } => {
                 if force {
                     self.should_quit = true;
                 } else if self.buffer.is_dirty() {
@@ -354,6 +406,31 @@ impl Editor {
                 }
             }
             Action::SaveAll => self.save_all(),
+            Action::Split(dir) => self.split_view(dir),
+            Action::CloseView => self.close_view(),
+            Action::FocusView(v) => self.focus_view(v),
+            Action::FocusDirection(d) => self.focus_direction(d),
+            Action::ScrollView(n) => self.scroll_view(n),
+            Action::SetCursor(pos) => {
+                self.cursor = self.buffer.clamp(pos);
+                self.clamp_cursor();
+                self.desired_col = self.cursor.col;
+            }
+            Action::TreeSelect(i) => {
+                self.tree.selected = i.min(self.tree.entries.len().saturating_sub(1));
+            }
+            Action::FindSelect(i) => {
+                if let Some(f) = &mut self.tree.finder {
+                    f.selected = i.min(f.matches.len().saturating_sub(1));
+                }
+            }
+            Action::ProblemsSelect(i) => {
+                self.problems.selected = i.min(self.diagnostics.len().saturating_sub(1));
+            }
+            Action::CommandPrefill(text) => {
+                self.set_mode(Mode::Command);
+                self.command_line = text;
+            }
             Action::OpenFile(p) => self.open_file(&p),
             Action::AlternateFile => match self.hidden.pop() {
                 Some(doc) => self.switch_to(doc),
@@ -511,29 +588,23 @@ impl Editor {
             return;
         }
         match Buffer::open(&path) {
-            Ok(b) => self.switch_to(Document::new(b)),
+            Ok(b) => {
+                let id = self.next_doc_id;
+                self.next_doc_id += 1;
+                self.switch_to(Document::new(b, id));
+            }
             Err(e) => self.error(format!("can't open {}: {e}", path.display())),
         }
     }
 
     /// Make `doc` the active file; the current one goes to the background
     /// (unless it's an untouched scratch buffer, which is just dropped).
-    fn switch_to(&mut self, mut doc: Document) {
+    fn switch_to(&mut self, doc: Document) {
         self.commit_pending_undo();
         if self.mode != Mode::Tree {
             self.set_mode(Mode::Normal);
         }
-        std::mem::swap(&mut self.buffer, &mut doc.buffer);
-        std::mem::swap(&mut self.cursor, &mut doc.cursor);
-        std::mem::swap(&mut self.desired_col, &mut doc.desired_col);
-        std::mem::swap(&mut self.scroll, &mut doc.scroll);
-        std::mem::swap(&mut self.undo_stack, &mut doc.undo_stack);
-        std::mem::swap(&mut self.redo_stack, &mut doc.redo_stack);
-        let scratch = doc.buffer.path().is_none() && !doc.buffer.is_dirty();
-        if !scratch {
-            self.hidden.push(doc);
-        }
-        self.clamp_cursor();
+        self.swap_in(doc);
         let lines = self.buffer.line_count();
         let dirty = if self.buffer.is_dirty() { " [+]" } else { "" };
         self.info(format!(
@@ -1163,11 +1234,11 @@ impl Editor {
 
     /// Keep the cursor inside the visible window.
     pub fn scroll_to_cursor(&mut self) {
-        self.tree.scroll_to_selected(self.view_height);
+        self.tree.scroll_to_selected(self.sidebar_height);
         self.problems.clamp(self.diagnostics.len());
         if let Some(f) = &mut self.tree.finder {
             // One row of the sidebar is the query line.
-            f.scroll_to_selected(self.view_height.saturating_sub(1));
+            f.scroll_to_selected(self.sidebar_height.saturating_sub(1));
         }
         let h = self.view_height.max(1);
         if self.cursor.line < self.scroll {
@@ -1206,7 +1277,16 @@ fn is_history(action: &Action) -> bool {
         | Action::ProblemsMove(_)
         | Action::ProblemsFirst
         | Action::ProblemsLast
-        | Action::ProblemsOpen => true,
+        | Action::ProblemsOpen
+        | Action::Split(_)
+        | Action::CloseView
+        | Action::FocusView(_)
+        | Action::FocusDirection(_)
+        | Action::ScrollView(_)
+        | Action::TreeSelect(_)
+        | Action::FindSelect(_)
+        | Action::ProblemsSelect(_)
+        | Action::CommandPrefill(_) => true,
         Action::Repeat(_, inner) => is_history(inner),
         _ => false,
     }

@@ -37,9 +37,15 @@ pub fn parse(input: &str) -> Result<Vec<Command>, String> {
         "q!" | "quit!" => vec![Edit(Action::Quit { force: true })],
         "wq" | "x" => vec![save(), Edit(Action::Quit { force: false })],
         "wa" => vec![Edit(Action::SaveAll)],
-        "qa" => vec![Edit(Action::Quit { force: false })],
-        "qa!" => vec![Edit(Action::Quit { force: true })],
-        "wqa" | "xa" => vec![Edit(Action::SaveAll), Edit(Action::Quit { force: false })],
+        "qa" => vec![Edit(Action::QuitAll { force: false })],
+        "qa!" => vec![Edit(Action::QuitAll { force: true })],
+        "wqa" | "xa" => vec![
+            Edit(Action::SaveAll),
+            Edit(Action::QuitAll { force: false }),
+        ],
+        "split" | "sp" => vec![Edit(Action::Split(rim_core::SplitDir::Horizontal))],
+        "vsplit" | "vs" => vec![Edit(Action::Split(rim_core::SplitDir::Vertical))],
+        "close" => vec![Edit(Action::CloseView)],
         "e" | "edit" => match arg {
             Some(p) => vec![Edit(Action::OpenFile(PathBuf::from(p)))],
             None => return Err("usage: :e <file>".into()),

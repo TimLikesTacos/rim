@@ -1,5 +1,6 @@
 //! The main loop: input -> keymap -> editor, background checks -> diagnostics, draw.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -7,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
-use rim_core::{Action, DiagnosticSource, Editor, HighlightSpan, Mode, Severity};
+use rim_core::{Action, DiagnosticSource, Editor, Mode, Popup, PopupKind, Severity};
 use rim_rust::{CheckKind, CheckResult, Highlighter};
 
 use crate::commands::{self, Command};
@@ -20,12 +21,10 @@ const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
 pub struct App {
     editor: Editor,
     keymap: Keymap,
-    highlighter: Highlighter,
-    highlights: Vec<HighlightSpan>,
-    /// Buffer version the highlights were computed for (unique across files).
-    highlight_version: Option<u64>,
-    /// File the highlighter's incremental parse tree belongs to.
-    highlight_path: Option<PathBuf>,
+    /// One incremental highlighter per document, with the buffer version
+    /// its spans were computed for (versions are unique across buffers).
+    highlighters: HashMap<usize, (Highlighter, u64)>,
+    highlights: rim_term::Highlights,
     project_root: Option<PathBuf>,
     check_tx: Sender<CheckResult>,
     check_rx: Receiver<CheckResult>,
@@ -43,10 +42,8 @@ impl App {
         Self {
             editor,
             keymap: Keymap::default(),
-            highlighter: Highlighter::new(),
-            highlights: Vec::new(),
-            highlight_version: None,
-            highlight_path: None,
+            highlighters: HashMap::new(),
+            highlights: HashMap::new(),
             project_root,
             check_tx,
             check_rx,
@@ -59,9 +56,12 @@ impl App {
     pub fn run(mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         let mut last_mode = None;
         loop {
-            let height = terminal.size()?.height;
-            self.editor.view_height = rim_term::text_height(height, &self.editor);
-            self.editor.problems.height = rim_term::problems_rows(height, &self.editor);
+            let size = terminal.size()?;
+            let screen = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+            let regions = rim_term::regions(screen, &self.editor);
+            self.editor.set_text_area(rim_term::to_area(regions.text));
+            self.editor.sidebar_height = regions.tree.map_or(1, |t| t.height as usize);
+            self.editor.problems.height = rim_term::problems_rows(size.height, &self.editor);
             self.editor.scroll_to_cursor();
             self.refresh_highlights();
             terminal.draw(|f| rim_term::draw(f, &self.editor, &self.highlights))?;
@@ -81,10 +81,15 @@ impl App {
             if event::poll(Duration::from_millis(50))? {
                 match event::read()? {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        // Any key closes a popup (and still does its job).
+                        self.editor.popup = None;
                         let outcome =
                             self.keymap
                                 .handle(self.editor.mode, key, &self.editor.command_line);
                         self.on_outcome(outcome);
+                        if self.keymap.leader_pending() {
+                            self.editor.popup = Some(leader_popup());
+                        }
                     }
                     _ => {}
                 }
@@ -92,27 +97,30 @@ impl App {
         }
     }
 
+    /// Re-highlight every document on screen whose text changed.
     fn refresh_highlights(&mut self) {
-        let buffer = &self.editor.buffer;
-        let v = buffer.version();
-        if self.highlight_version == Some(v) {
-            return;
+        for view in self.editor.views() {
+            let buffer = view.buffer;
+            let v = buffer.version();
+            let entry = self
+                .highlighters
+                .entry(view.doc_id)
+                .or_insert_with(|| (Highlighter::new(), u64::MAX));
+            if entry.1 == v {
+                continue;
+            }
+            entry.1 = v;
+            // Rust only: Cargo.toml, README.md etc. are shown plain.
+            let is_rust = buffer
+                .path()
+                .is_none_or(|p| p.extension().is_some_and(|e| e == "rs"));
+            let spans = if is_rust {
+                entry.0.highlight(buffer.text())
+            } else {
+                Vec::new()
+            };
+            self.highlights.insert(view.doc_id, spans);
         }
-        self.highlight_version = Some(v);
-        // Switched files: the incremental parse tree is for the old one.
-        if self.highlight_path.as_deref() != buffer.path() {
-            self.highlighter = Highlighter::new();
-            self.highlight_path = buffer.path().map(PathBuf::from);
-        }
-        // Rust only: Cargo.toml, README.md etc. are shown plain.
-        let is_rust = buffer
-            .path()
-            .is_none_or(|p| p.extension().is_some_and(|e| e == "rs"));
-        self.highlights = if is_rust {
-            self.highlighter.highlight(buffer.text())
-        } else {
-            Vec::new()
-        };
     }
 
     fn on_outcome(&mut self, outcome: Outcome) {
@@ -302,5 +310,17 @@ impl App {
         } else {
             self.editor.info(summary)
         }
+    }
+}
+
+/// The which-key style list shown after Space.
+fn leader_popup() -> Popup {
+    Popup {
+        title: "Space".into(),
+        lines: crate::keymap::LEADER_KEYS
+            .iter()
+            .map(|(k, what)| format!("{k}  {what}"))
+            .collect(),
+        kind: PopupKind::Menu,
     }
 }

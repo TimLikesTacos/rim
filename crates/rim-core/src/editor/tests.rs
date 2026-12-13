@@ -754,3 +754,83 @@ fn problems_panel_sorts_and_jumps() {
     e.apply(Action::ProblemsMove(99)); // clamped, no panic
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+// ---------------------------------------------------------------- splits
+
+#[test]
+fn splits_share_documents_with_separate_cursors() {
+    use crate::layout::{Area, Direction, SplitDir};
+    let dir = temp_files(&[("a.rs", "1\n2\n3\n4\n"), ("b.rs", "b\n")]);
+    let mut e = Editor::new(Buffer::open(&dir.join("a.rs")).unwrap(), Config::default());
+    e.set_text_area(Area::new(0, 0, 81, 20));
+
+    e.apply(Action::Move(Motion::FileEnd));
+    e.apply(Action::Split(SplitDir::Vertical)); // new view (right) on a.rs, focused
+    assert_eq!(e.view_count(), 2);
+    assert_eq!(e.active_view, 1);
+    assert_eq!(e.view_height, 19); // header row
+    e.apply(Action::Move(Motion::FileStart));
+    e.apply(Action::OpenFile(dir.join("b.rs")));
+    assert_eq!(text(&e), "b");
+
+    // Left view still shows a.rs with its own cursor; edits there show in both.
+    e.apply(Action::FocusDirection(Direction::Left));
+    assert_eq!(e.active_view, 0);
+    assert_eq!(text(&e), "1\n2\n3\n4");
+    assert_eq!(e.cursor.line, 3);
+    e.apply(Action::Split(SplitDir::Horizontal)); // view 2 below view 0, on a.rs
+    e.apply(Action::DeleteLine);
+    e.apply(Action::FocusDirection(Direction::Up));
+    assert_eq!(e.active_view, 0);
+    assert_eq!(text(&e), "1\n2\n3");
+    assert_eq!(e.cursor.line, 2); // clamped after the other view's edit
+
+    let views = e.views();
+    assert_eq!(views.len(), 3);
+    assert!(views.iter().all(|v| v.header));
+    assert_eq!(views.iter().filter(|v| v.active).count(), 1);
+    let right = views.iter().find(|v| v.id == 1).unwrap();
+    assert_eq!(right.buffer.text().to_string(), "b");
+
+    // :q closes splits; the last one quits.
+    e.apply(Action::Quit { force: false });
+    assert_eq!(e.view_count(), 2);
+    assert!(!e.should_quit());
+    e.apply(Action::CloseView);
+    assert_eq!(e.view_count(), 1);
+    e.apply(Action::CloseView);
+    assert!(e.message.as_ref().unwrap().text.contains("only split"));
+    assert!(!e.views()[0].header);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ctrl_arrows_reach_tree_and_problems() {
+    use crate::layout::{Area, Direction};
+    let mut e = ed("x");
+    e.set_text_area(Area::new(30, 0, 50, 20));
+    e.tree.visible = true;
+    e.problems.visible = true;
+    e.apply(Action::FocusDirection(Direction::Left));
+    assert_eq!(e.mode, Mode::Tree);
+    e.apply(Action::FocusDirection(Direction::Right));
+    assert_eq!(e.mode, Mode::Normal);
+    e.apply(Action::FocusDirection(Direction::Down));
+    assert_eq!(e.mode, Mode::Problems);
+    e.apply(Action::FocusDirection(Direction::Up));
+    assert_eq!(e.mode, Mode::Normal);
+}
+
+#[test]
+fn scroll_view_drags_cursor_along() {
+    use crate::layout::Area;
+    let mut e = ed(&"x\n".repeat(100));
+    e.set_text_area(Area::new(0, 0, 80, 10));
+    e.apply(Action::ScrollView(20));
+    assert_eq!(e.scroll, 20);
+    assert_eq!(e.cursor.line, 20);
+    e.apply(Action::SetCursor(Position::new(25, 0)));
+    e.apply(Action::ScrollView(-30));
+    assert_eq!(e.scroll, 0);
+    assert_eq!(e.cursor.line, 9);
+}

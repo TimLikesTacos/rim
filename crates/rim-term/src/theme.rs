@@ -129,6 +129,40 @@ pub fn find_match() -> Style {
     Style::default().fg(YELLOW).add_modifier(Modifier::BOLD)
 }
 
+/// File name bar on top of each split.
+pub fn view_header() -> Style {
+    Style::default().bg(BAR_BG).fg(GRAY)
+}
+
+pub fn view_header_active() -> Style {
+    Style::default()
+        .bg(SELECTION_BG)
+        .fg(FG)
+        .add_modifier(Modifier::BOLD)
+}
+
+// ------------------------------------------------------------------ popups
+
+pub fn popup() -> Style {
+    Style::default().bg(BAR_BG).fg(FG)
+}
+
+pub fn popup_border() -> Style {
+    Style::default().bg(BAR_BG).fg(GRAY)
+}
+
+pub fn popup_title() -> Style {
+    Style::default()
+        .bg(BAR_BG)
+        .fg(CYAN)
+        .add_modifier(Modifier::BOLD)
+}
+
+/// Code inside hover docs.
+pub fn popup_code() -> Style {
+    Style::default().bg(BAR_BG).fg(YELLOW)
+}
+
 pub fn tree_border() -> Style {
     Style::default().fg(GRAY)
 }

@@ -8,6 +8,7 @@ pub mod config;
 pub mod diagnostic;
 pub mod editor;
 pub mod highlight;
+pub mod layout;
 pub mod mode;
 pub mod tree;
 
@@ -15,7 +16,10 @@ pub use action::{Action, Motion};
 pub use buffer::{Buffer, Position};
 pub use config::Config;
 pub use diagnostic::{Diagnostic, DiagnosticSource, Severity, TestSummary};
-pub use editor::{Editor, Message, MessageKind, ProblemsPanel, Register};
+pub use editor::{
+    Editor, Message, MessageKind, Popup, PopupKind, ProblemsPanel, Register, ViewInfo,
+};
 pub use highlight::{HighlightKind, HighlightSpan};
+pub use layout::{Area, Direction, Layout, SplitDir};
 pub use mode::Mode;
 pub use tree::{FileTree, FindMatch, Finder, TreeEntry};

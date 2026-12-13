@@ -3,11 +3,14 @@
 //! Normal mode grammar: `[count] [operator] motion`, plus single-key commands.
 //! e.g. `3j`, `dw`, `2dd`, `c$`, `5G`, `gg`, `]d`.
 //!
+//! Space is the leader key: Space then a letter (see [`LEADER_KEYS`]); a
+//! popup lists them. Ctrl-arrows move between splits, tree and problems.
+//!
 //! File tree: Ctrl-b opens/focuses/closes it, Ctrl-l / Esc go back to the
 //! text (Ctrl-h is avoided: terminals send it as Backspace). In the tree: j/k move, l/Enter open, h collapse, r refresh, q close.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use rim_core::{Action, Mode, Motion};
+use rim_core::{Action, Direction, Mode, Motion, SplitDir};
 
 pub enum Outcome {
     /// Nothing to do (yet): unknown key, or a partial sequence like `d` or `g`.
@@ -27,10 +30,49 @@ pub struct Keymap {
     operator: Option<char>,
     /// Pending prefix key: `g`, `]` or `[`.
     prefix: Option<char>,
+    /// Space was pressed; the next key picks from [`LEADER_KEYS`].
+    leader: bool,
 }
 
+/// Space + key. Shown in the leader popup in this order.
+pub const LEADER_KEYS: &[(char, &str)] = &[
+    ('v', "split vertical"),
+    ('h', "split horizontal"),
+    ('x', "close split"),
+    ('f', "find file"),
+    ('e', "file tree"),
+    ('p', "problems"),
+    ('r', "rename symbol"),
+    ('t', "run tests"),
+    ('w', "watch on/off"),
+    ('s', "save all"),
+];
+
 impl Keymap {
+    /// Waiting for the key after Space?
+    pub fn leader_pending(&self) -> bool {
+        self.leader
+    }
+
     pub fn handle(&mut self, mode: Mode, key: KeyEvent, command_line: &str) -> Outcome {
+        // Ctrl-arrows pick the active split / panel from (almost) anywhere.
+        if key.modifiers.contains(KeyModifiers::CONTROL) && !mode.is_prompt() && mode != Mode::Find
+        {
+            let dir = match key.code {
+                KeyCode::Left => Some(Direction::Left),
+                KeyCode::Right => Some(Direction::Right),
+                KeyCode::Up => Some(Direction::Up),
+                KeyCode::Down => Some(Direction::Down),
+                _ => None,
+            };
+            if let Some(d) = dir {
+                self.reset();
+                return one(Action::FocusDirection(d));
+            }
+        }
+        if std::mem::take(&mut self.leader) {
+            return self.leader_key(key);
+        }
         match mode {
             Mode::Normal => self.normal(key, false),
             Mode::Visual | Mode::VisualLine => self.normal(key, true),
@@ -136,6 +178,11 @@ impl Keymap {
 
         if visual {
             return self.visual_command(c);
+        }
+        if c == ' ' && self.operator.is_none() && self.count.is_none() {
+            self.reset();
+            self.leader = true;
+            return Outcome::None;
         }
 
         // Operators: `d`, `c`, `y`, and doubled for whole lines (`dd`, `cc`, `yy`).
@@ -254,6 +301,27 @@ impl Keymap {
             KeyCode::Char(':') => SetMode(Mode::Command),
             _ => return Outcome::None,
         })
+    }
+
+    fn leader_key(&mut self, key: KeyEvent) -> Outcome {
+        use Action::*;
+        self.reset();
+        let KeyCode::Char(c) = key.code else {
+            return Outcome::None;
+        };
+        match c {
+            'v' => one(Split(SplitDir::Vertical)),
+            'h' => one(Split(SplitDir::Horizontal)),
+            'x' => one(CloseView),
+            'f' => one(FindStart),
+            'e' => one(ToggleTree),
+            'p' => one(ToggleProblems),
+            'r' => Outcome::Submit("rename".into()),
+            't' => Outcome::Submit("test".into()),
+            'w' => Outcome::Submit("watch".into()),
+            's' => Outcome::Submit("wa".into()),
+            _ => Outcome::None,
+        }
     }
 
     fn visual_command(&mut self, c: char) -> Outcome {
@@ -464,6 +532,30 @@ mod tests {
             panic!()
         };
         assert_eq!(a, vec![ToggleTree]);
+    }
+
+    #[test]
+    fn leader_and_ctrl_arrows() {
+        let mut km = Keymap::default();
+        let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
+        assert!(matches!(km.handle(Mode::Normal, space, ""), Outcome::None));
+        assert!(km.leader_pending());
+        let v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE);
+        let Outcome::Actions(a) = km.handle(Mode::Normal, v, "") else {
+            panic!()
+        };
+        assert_eq!(a, vec![Split(SplitDir::Vertical)]);
+        assert!(!km.leader_pending());
+        assert_eq!(n(" x"), vec![CloseView]);
+        assert_eq!(n(" q"), vec![]);
+
+        let ctrl_left = KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL);
+        for mode in [Mode::Normal, Mode::Insert, Mode::Tree, Mode::Problems] {
+            let Outcome::Actions(a) = km.handle(mode, ctrl_left, "") else {
+                panic!()
+            };
+            assert_eq!(a, vec![FocusDirection(Direction::Left)]);
+        }
     }
 
     #[test]

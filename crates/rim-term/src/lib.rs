@@ -1,6 +1,7 @@
 //! rim-term: draws an `Editor` with ratatui. Read-only over editor state.
 
 mod diagnostics;
+mod popup;
 mod problems;
 mod status;
 mod text;
@@ -14,7 +15,9 @@ use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use rim_core::{Diagnostic, Editor, HighlightSpan, Mode, Position};
+use std::collections::HashMap;
+
+use rim_core::{Area, Buffer, Diagnostic, Editor, HighlightSpan, Mode, Position, ViewInfo};
 
 pub use text::{hscroll, visual_col};
 
@@ -37,9 +40,6 @@ pub fn set_cursor_style(mode: Mode) {
     let _ = execute!(std::io::stdout(), style);
 }
 
-/// Lines reserved below the text area (status line + message/command line).
-const BOTTOM_ROWS: u16 = 2;
-
 /// Rows the problems panel takes (header included), 0 when hidden.
 fn problems_height(total_height: u16, editor: &Editor) -> u16 {
     if editor.problems.visible {
@@ -49,79 +49,131 @@ fn problems_height(total_height: u16, editor: &Editor) -> u16 {
     }
 }
 
-/// Height of the text area for a terminal of `total_height` rows.
-pub fn text_height(total_height: u16, editor: &Editor) -> usize {
-    total_height
-        .saturating_sub(BOTTOM_ROWS + problems_height(total_height, editor))
-        .max(1) as usize
-}
-
 /// Rows of problems the panel can list (its header excluded).
 pub fn problems_rows(total_height: u16, editor: &Editor) -> usize {
     problems_height(total_height, editor).saturating_sub(1) as usize
 }
 
-pub fn draw(frame: &mut Frame, editor: &Editor, highlights: &[HighlightSpan]) {
+/// Highlight spans per document id (see [`rim_core::ViewInfo::doc_id`]).
+pub type Highlights = HashMap<usize, Vec<HighlightSpan>>;
+
+/// Where everything goes on screen.
+#[derive(Debug, Clone, Copy)]
+pub struct Regions {
+    /// File tree sidebar (border included), if visible.
+    pub tree: Option<Rect>,
+    /// Problems panel (header included), if visible.
+    pub problems: Option<Rect>,
+    /// All views (splits) together.
+    pub text: Rect,
+    pub status: Rect,
+    pub command: Rect,
+}
+
+pub fn regions(total: Rect, editor: &Editor) -> Regions {
+    let [main, problems, status, command] = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(problems_height(total.height, editor)),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(total);
+    let (tree, text) = if editor.tree.visible {
+        let [tree, rest] = Layout::horizontal([
+            Constraint::Length(tree::width(main.width)),
+            Constraint::Min(1),
+        ])
+        .areas(main);
+        (Some(tree), rest)
+    } else {
+        (None, main)
+    };
+    Regions {
+        tree,
+        problems: editor.problems.visible.then_some(problems),
+        text,
+        status,
+        command,
+    }
+}
+
+/// Convert between ratatui and rim-core rectangles.
+pub fn to_area(r: Rect) -> Area {
+    Area::new(r.x, r.y, r.width, r.height)
+}
+
+fn to_rect(a: Area) -> Rect {
+    Rect::new(a.x, a.y, a.width, a.height)
+}
+
+pub fn draw(frame: &mut Frame, editor: &Editor, highlights: &Highlights) {
     let (selection, linewise) = (editor.selection(), editor.mode == Mode::VisualLine);
     draw_with_selection(frame, editor, highlights, selection, linewise);
 }
 
 /// Like [`draw`], with an explicit visual selection (normalized, inclusive
-/// end). `linewise` selects whole lines.
+/// end) for the active view. `linewise` selects whole lines.
 pub fn draw_with_selection(
     frame: &mut Frame,
     editor: &Editor,
-    highlights: &[HighlightSpan],
+    highlights: &Highlights,
     selection: Option<(Position, Position)>,
     linewise: bool,
 ) {
-    let [text_area, problems_area, status_area, cmd_area] = Layout::vertical([
-        Constraint::Min(1),
-        Constraint::Length(problems_height(frame.area().height, editor)),
-        Constraint::Length(1),
-        Constraint::Length(1),
-    ])
-    .areas(frame.area());
-    if editor.problems.visible {
-        problems::draw(frame, problems_area, editor);
+    let r = regions(frame.area(), editor);
+    if let Some(area) = r.problems {
+        problems::draw(frame, area, editor);
     }
-
-    let text_area = if editor.tree.visible {
-        let [tree_area, rest] = Layout::horizontal([
-            Constraint::Length(tree::width(text_area.width)),
-            Constraint::Min(1),
-        ])
-        .areas(text_area);
-        tree::draw(frame, tree_area, editor);
-        rest
-    } else {
-        text_area
-    };
-    draw_text(frame, text_area, editor, highlights, selection, linewise);
-    status::draw_status(frame, status_area, editor, status::spinner_now());
-    status::draw_bottom(frame, cmd_area, editor);
+    if let Some(area) = r.tree {
+        tree::draw(frame, area, editor);
+    }
+    let views = editor.views_in(to_area(r.text));
+    for view in &views {
+        let hl = highlights.get(&view.doc_id).map_or(&[][..], Vec::as_slice);
+        let sel = if view.active { selection } else { None };
+        draw_view(frame, editor, view, hl, sel, linewise);
+        // Separator to the right of views that don't touch the right edge.
+        if view.area.right() < r.text.right() {
+            let x = view.area.right();
+            let sep: Vec<Line> = (0..view.area.height).map(|_| Line::from("│")).collect();
+            frame.render_widget(
+                Paragraph::new(sep).style(theme::tree_border()),
+                Rect::new(x, view.area.y, 1, view.area.height),
+            );
+        }
+    }
+    status::draw_status(frame, r.status, editor, status::spinner_now());
+    status::draw_bottom(frame, r.command, editor);
+    if let Some(p) = &editor.popup {
+        popup::draw(frame, &r, editor, p);
+    }
 }
 
 /// Width of the line-number part of the gutter (0 when disabled).
-fn number_width(editor: &Editor) -> usize {
+fn number_width(editor: &Editor, buf: &Buffer) -> usize {
     if !editor.config.editor.line_numbers {
         return 0;
     }
-    (editor.buffer.line_count().to_string().len() + 1).max(3)
+    (buf.line_count().to_string().len() + 1).max(3)
 }
 
 /// Total gutter width: sign column, line numbers, one space.
-fn gutter_width(editor: &Editor) -> u16 {
-    (1 + number_width(editor) + 1) as u16
+pub fn gutter_width(editor: &Editor, buf: &Buffer) -> u16 {
+    (1 + number_width(editor, buf) + 1) as u16
 }
 
-fn gutter(editor: &Editor, diags: &[&Diagnostic], line_idx: usize) -> Vec<Span<'static>> {
+fn gutter(
+    editor: &Editor,
+    buf: &Buffer,
+    cursor_line: usize,
+    diags: &[&Diagnostic],
+    line_idx: usize,
+) -> Vec<Span<'static>> {
     let sign = match diagnostics::sign(diags, line_idx) {
         Some((c, style)) => Span::styled(c.to_string(), style),
         None => Span::raw(" "),
     };
-    let width = number_width(editor);
-    let cursor_line = editor.cursor.line;
+    let width = number_width(editor, buf);
     let n = if editor.config.editor.relative_line_numbers && line_idx != cursor_line {
         line_idx.abs_diff(cursor_line)
     } else {
@@ -147,25 +199,66 @@ fn line_highlights(all: &[HighlightSpan], line: usize) -> &[HighlightSpan] {
     &all[start..start + len]
 }
 
-fn draw_text(
+/// Horizontal scroll of a view (stateless: keeps its cursor visible).
+pub fn view_hscroll(editor: &Editor, view: &ViewInfo) -> usize {
+    let tab = editor.config.editor.tab_width.max(1);
+    let text_w = view
+        .text
+        .width
+        .saturating_sub(gutter_width(editor, view.buffer)) as usize;
+    text::hscroll(
+        &view.buffer.line_string(view.cursor.line),
+        view.cursor.col,
+        tab,
+        text_w,
+    )
+}
+
+fn draw_view(
     frame: &mut Frame,
-    area: Rect,
     editor: &Editor,
+    view: &ViewInfo,
     highlights: &[HighlightSpan],
     selection: Option<(Position, Position)>,
     linewise: bool,
 ) {
+    if view.header {
+        let name = view
+            .buffer
+            .path()
+            .and_then(|p| p.file_name())
+            .map_or_else(|| "[scratch]".into(), |n| n.to_string_lossy().into_owned());
+        let dirty = if view.buffer.is_dirty() { " [+]" } else { "" };
+        let style = if view.active {
+            theme::view_header_active()
+        } else {
+            theme::view_header()
+        };
+        let text = format!(" {name}{dirty}");
+        let pad = (view.area.width as usize).saturating_sub(text.chars().count());
+        frame.render_widget(
+            Paragraph::new(Line::from(format!("{text}{}", " ".repeat(pad)))).style(style),
+            Rect::new(view.area.x, view.area.y, view.area.width, 1),
+        );
+    }
+
+    let area = to_rect(view.text);
     let tab = editor.config.editor.tab_width.max(1);
-    let buf = &editor.buffer;
-    let gutter_w = gutter_width(editor);
+    let buf = view.buffer;
+    let gutter_w = gutter_width(editor, buf);
     let text_w = (area.width.saturating_sub(gutter_w)) as usize;
-    let cursor_line = buf.line_string(editor.cursor.line);
-    let hscroll = text::hscroll(&cursor_line, editor.cursor.col, tab, text_w);
-    let diags: Vec<&Diagnostic> = editor.buffer_diagnostics().collect();
+    let cursor_line = buf.line_string(view.cursor.line);
+    let hscroll = view_hscroll(editor, view);
+    let path = buf.path();
+    let diags: Vec<&Diagnostic> = editor
+        .diagnostics
+        .iter()
+        .filter(|d| path.is_some() && Some(d.path.as_path()) == path)
+        .collect();
 
     let mut lines = Vec::with_capacity(area.height as usize);
     for row in 0..area.height as usize {
-        let line_idx = editor.scroll + row;
+        let line_idx = view.scroll + row;
         if line_idx >= buf.line_count() {
             lines.push(Line::from(Span::styled("~", theme::tilde())));
             continue;
@@ -178,19 +271,23 @@ fn draw_text(
             selection: text::selection_range(selection, linewise, line_idx, line_len),
             eol: diagnostics::eol_message(&diags, line_idx),
         };
-        let mut spans = gutter(editor, &diags, line_idx);
+        let mut spans = gutter(editor, buf, view.cursor.line, &diags, line_idx);
         spans.extend(text::render_line(&line, tab, hscroll, text_w, &deco));
         lines.push(Line::from(spans));
     }
     frame.render_widget(Paragraph::new(lines), area);
 
-    // No text cursor while typing in the bottom line or browsing the tree.
-    if editor.mode.is_prompt() || matches!(editor.mode, Mode::Tree | Mode::Find | Mode::Problems) {
+    // Text cursor only in the active view, and not while typing in the
+    // bottom line or browsing the tree / problems.
+    if !view.active
+        || editor.mode.is_prompt()
+        || matches!(editor.mode, Mode::Tree | Mode::Find | Mode::Problems)
+    {
         return;
     }
-    let row = editor.cursor.line.checked_sub(editor.scroll);
+    let row = view.cursor.line.checked_sub(view.scroll);
     if let Some(row) = row.filter(|&r| r < area.height as usize) {
-        let vcol = text::visual_col(&cursor_line, editor.cursor.col, tab) - hscroll;
+        let vcol = text::visual_col(&cursor_line, view.cursor.col, tab) - hscroll;
         let x = (area.x + gutter_w + vcol as u16).min(area.right().saturating_sub(1));
         frame.set_cursor_position((x, area.y + row as u16));
     }
@@ -249,7 +346,8 @@ mod tests {
         linewise: bool,
     ) -> Terminal<TestBackend> {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-        t.draw(|f| draw_with_selection(f, e, hl, sel, linewise))
+        let hl: Highlights = HashMap::from([(e.doc_id, hl.to_vec())]);
+        t.draw(|f| draw_with_selection(f, e, &hl, sel, linewise))
             .unwrap();
         t
     }
@@ -466,5 +564,22 @@ mod tests {
         );
         // The selected row is highlighted.
         assert!(t.backend().buffer()[(1, 1)].bg != ratatui::style::Color::Reset);
+    }
+
+    #[test]
+    fn splits_render_side_by_side_with_headers() {
+        use rim_core::{Action, SplitDir};
+        let mut e = editor("left text");
+        e.apply(Action::Split(SplitDir::Vertical));
+        let mut t = render(&e, &[], 41, 6);
+        let top = row(&t, 0);
+        // Two 20-wide views around a 1-col separator, each with a header.
+        assert!(top.starts_with(" [scratch]"), "{top}");
+        assert_eq!(top.chars().nth(20), Some('│'));
+        assert!(row(&t, 1).contains("left text"));
+        assert_eq!(row(&t, 1).matches("left text").count(), 2);
+        // Cursor is in the active (right, new) view.
+        let (x, y) = t.get_cursor_position().map(|p| (p.x, p.y)).unwrap();
+        assert!(x > 20 && y == 1, "cursor at {x},{y}");
     }
 }
