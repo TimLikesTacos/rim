@@ -938,3 +938,35 @@ fn next_error_cycles_across_files() {
     assert_eq!(e.cursor.line, 1);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn popup_scrolling_is_clamped() {
+    let mut e = ed("");
+    e.popup = Some(Popup {
+        title: "docs".into(),
+        lines: vec!["x".into(); 40],
+        kind: PopupKind::Hover,
+        rows: 40,
+        height: 10,
+        ..Default::default()
+    });
+    let scroll = |e: &Editor| e.popup.as_ref().unwrap().scroll;
+    e.apply(Action::PopupFocus);
+    assert!(e.popup.as_ref().unwrap().focused);
+    e.apply(Action::PopupScroll(-1));
+    assert_eq!(scroll(&e), 0);
+    e.apply(Action::PopupScroll(3));
+    assert_eq!(scroll(&e), 3);
+    e.apply(Action::PopupHalfPage(1));
+    assert_eq!(scroll(&e), 8);
+    e.apply(Action::PopupBottom);
+    assert_eq!(scroll(&e), 30);
+    e.apply(Action::PopupScroll(5));
+    assert_eq!(scroll(&e), 30);
+    e.apply(Action::PopupHalfPage(-1));
+    assert_eq!(scroll(&e), 25);
+    e.apply(Action::PopupTop);
+    assert_eq!(scroll(&e), 0);
+    e.apply(Action::PopupClose);
+    assert!(e.popup.is_none());
+}

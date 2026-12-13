@@ -125,7 +125,10 @@ mod tests {
     use crate::{Action, Config, Editor, Mode};
 
     fn files() -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("rim-core-loc-{}", std::process::id()));
+        // A folder per call: tests run in parallel and rewrite these files.
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("rim-core-loc-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (a, b) = (dir.join("a.rs"), dir.join("b.rs"));
         std::fs::write(&a, "fn a() {}\nlet foo = 1;\n").unwrap();

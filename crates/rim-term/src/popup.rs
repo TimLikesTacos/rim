@@ -9,43 +9,81 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{Regions, text, theme, to_area};
 
-/// Most rows a hover popup takes; longer docs are cut with "…".
+/// Most rows a hover popup shows at once; longer docs scroll (`K` again).
 const MAX_HOVER_ROWS: u16 = 16;
 const MAX_HOVER_WIDTH: u16 = 84;
 
 pub fn draw(frame: &mut Frame, regions: &Regions, editor: &Editor, popup: &Popup) {
-    let area = match popup.kind {
-        PopupKind::Menu => menu_area(regions.text, popup),
-        PopupKind::Hover => hover_area(regions, editor, popup),
+    let Some(area) = popup_area(regions, editor, popup) else {
+        return;
     };
-    let Some(area) = area else { return };
-    let block = Block::default()
+    let inner = area.inner(ratatui::layout::Margin::new(1, 1));
+    let (rows, height) = (content_rows(popup, inner.width), inner.height as usize);
+    let scroll = popup.scroll.min(rows.saturating_sub(height));
+    let border = if popup.focused {
+        theme::popup_title()
+    } else {
+        theme::popup_border()
+    };
+    let mut block = Block::default()
         .borders(Borders::ALL)
-        .border_style(theme::popup_border())
+        .border_style(border)
         .title(Span::styled(
             format!(" {} ", popup.title),
             theme::popup_title(),
         ))
         .style(theme::popup());
-    let inner_rows = area.height.saturating_sub(2) as usize;
-    let lines = styled_lines(popup, area.width.saturating_sub(2) as usize);
+    if let Some(ind) = indicator(popup.focused, scroll, height, rows) {
+        block =
+            block.title_bottom(Line::from(Span::styled(ind, theme::popup_title())).right_aligned());
+    }
     frame.render_widget(Clear, area);
     frame.render_widget(
-        Paragraph::new(lines)
+        paragraph(popup, inner.width)
             .block(block)
-            .wrap(Wrap { trim: false }),
+            .scroll((scroll.min(u16::MAX as usize) as u16, 0)),
         area,
     );
-    // Mark truncation.
-    if popup.kind == PopupKind::Hover
-        && wrapped_rows(popup, area.width.saturating_sub(2)) > inner_rows
-    {
-        let y = area.bottom().saturating_sub(2);
-        frame.render_widget(
-            Paragraph::new(Span::styled("…", theme::popup_title())),
-            Rect::new(area.right().saturating_sub(3), y, 1, 1),
-        );
+}
+
+/// Bottom-border hint for a popup with more rows than fit: where we are,
+/// and (until focused) how to scroll. None when everything fits.
+fn indicator(focused: bool, scroll: usize, height: usize, rows: usize) -> Option<String> {
+    if rows <= height || height == 0 {
+        return None;
     }
+    let pos = format!("{}-{}/{}", scroll + 1, (scroll + height).min(rows), rows);
+    Some(if focused {
+        format!(" {pos} ")
+    } else {
+        format!(" ▼ K to scroll  {pos} ")
+    })
+}
+
+fn popup_area(regions: &Regions, editor: &Editor, popup: &Popup) -> Option<Rect> {
+    match popup.kind {
+        PopupKind::Menu => menu_area(regions.text, popup),
+        PopupKind::Hover => hover_area(regions, editor, popup),
+    }
+}
+
+/// `(content rows, visible rows)` of the open popup as it would be drawn on
+/// `screen`, for scrolling it.
+pub fn rows(screen: Rect, editor: &Editor) -> Option<(usize, usize)> {
+    let popup = editor.popup.as_ref()?;
+    let area = popup_area(&crate::regions(screen, editor), editor, popup)?;
+    let inner = area.inner(ratatui::layout::Margin::new(1, 1));
+    Some((content_rows(popup, inner.width), inner.height as usize))
+}
+
+/// The content, wrapped at `width` (the box's inner width).
+fn paragraph(popup: &Popup, width: u16) -> Paragraph<'static> {
+    Paragraph::new(styled_lines(popup, width as usize)).wrap(Wrap { trim: false })
+}
+
+/// Display rows of the content when wrapped at `width`, exactly as drawn.
+fn content_rows(popup: &Popup, width: u16) -> usize {
+    paragraph(popup, width).line_count(width.max(1))
 }
 
 /// Fenced code blocks (```) lose their fences and get a code colour.
@@ -138,11 +176,6 @@ fn content_widths(popup: &Popup) -> impl Iterator<Item = usize> {
     styled_lines(popup, 3).into_iter().map(|l| l.width())
 }
 
-fn wrapped_rows(popup: &Popup, width: u16) -> usize {
-    let w = width.max(1) as usize;
-    content_widths(popup).map(|l| l.div_ceil(w).max(1)).sum()
-}
-
 /// Bottom-right corner of the text area, like which-key.
 fn menu_area(text: Rect, popup: &Popup) -> Option<Rect> {
     let w = content_widths(popup)
@@ -169,10 +202,10 @@ fn hover_area(regions: &Regions, editor: &Editor, popup: &Popup) -> Option<Rect>
     let cy = view.text.y + view.cursor.line.saturating_sub(view.scroll) as u16;
 
     let longest = content_widths(popup).max().unwrap_or(0) as u16;
-    let w = (longest + 2)
+    let mut w = (longest + 2)
         .clamp(popup.title.width() as u16 + 6, MAX_HOVER_WIDTH)
         .min(screen.width);
-    let rows = wrapped_rows(popup, w.saturating_sub(2)) as u16;
+    let rows = content_rows(popup, w.saturating_sub(2)).min(u16::MAX as usize) as u16;
     let h = (rows + 2).min(MAX_HOVER_ROWS + 2);
     let below = screen.bottom().saturating_sub(cy + 1);
     let above = cy.saturating_sub(screen.y);
@@ -181,6 +214,12 @@ fn hover_area(regions: &Regions, editor: &Editor, popup: &Popup) -> Option<Rect>
     } else {
         (cy.saturating_sub(h.min(above)), h.min(above))
     };
+    // Room for the scroll indicator in the bottom border.
+    let rows = rows as usize;
+    let visible = h.saturating_sub(2) as usize;
+    if let Some(ind) = indicator(false, rows.saturating_sub(visible), visible, rows) {
+        w = w.max(ind.width() as u16 + 4).min(screen.width);
+    }
     let x = cx.min(screen.right().saturating_sub(w)).max(screen.x);
     (h >= 3).then_some(Rect::new(x, y, w, h))
 }
@@ -209,6 +248,7 @@ mod tests {
             .map(String::from)
             .to_vec(),
             kind: PopupKind::Hover,
+            ..Default::default()
         };
         let lines = styled_lines(&popup, 20);
         let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
@@ -256,6 +296,7 @@ mod tests {
                 "go [here](https://example.com)".into(),
             ],
             kind: PopupKind::Hover,
+            ..Default::default()
         };
         let lines = styled_lines(&popup, 20);
         assert_eq!(
@@ -264,5 +305,76 @@ mod tests {
         );
         assert_eq!(lines[1].spans[1].style, theme::popup_link(theme::popup()));
         assert_eq!(content_widths(&popup).collect::<Vec<_>>(), [4, 7]);
+    }
+
+    /// Render the editor with a 30-line hover popup at `scroll` on a
+    /// 40x14 screen; returns all screen rows.
+    fn render_hover(scroll: usize, focused: bool) -> (Vec<String>, Option<(usize, usize)>) {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut e = Editor::new(
+            rim_core::Buffer::from_text("fn main() {}\n"),
+            rim_core::Config::default(),
+        );
+        let screen = Rect::new(0, 0, 40, 14);
+        e.set_text_area(to_area(crate::regions(screen, &e).text));
+        e.popup = Some(Popup {
+            title: "docs".into(),
+            lines: (1..=30).map(|i| format!("line {i}")).collect(),
+            kind: PopupKind::Hover,
+            scroll,
+            focused,
+            ..Default::default()
+        });
+        let sizes = rows(screen, &e);
+        let mut t = Terminal::new(TestBackend::new(40, 14)).unwrap();
+        t.draw(|f| crate::draw(f, &e, &Default::default())).unwrap();
+        let buf = t.backend().buffer();
+        let rows = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        (rows, sizes)
+    }
+
+    #[test]
+    fn hover_scrolls_with_position_indicator() {
+        // Text area is 12 rows; the popup opens below line 1: 11 rows, 9 inside.
+        let (screen, sizes) = render_hover(0, false);
+        assert_eq!(sizes, Some((30, 9)));
+        assert!(screen[2].contains("│line 1 "), "{screen:#?}");
+        assert!(screen[10].contains("│line 9 "), "{screen:#?}");
+        assert!(screen[11].contains("▼ K to scroll  1-9/30"), "{screen:#?}");
+
+        let (screen, _) = render_hover(5, true);
+        assert!(screen[2].contains("│line 6 "), "{screen:#?}");
+        assert!(screen[10].contains("│line 14 "), "{screen:#?}");
+        assert!(screen[11].contains(" 6-14/30 "), "{screen:#?}");
+        assert!(!screen[11].contains("K to scroll"));
+
+        // Past the end is clamped to the last page.
+        let (screen, _) = render_hover(100, true);
+        assert!(screen[10].contains("│line 30 "), "{screen:#?}");
+        assert!(screen[11].contains(" 22-30/30 "), "{screen:#?}");
+    }
+
+    #[test]
+    fn short_hover_has_no_indicator() {
+        assert_eq!(indicator(false, 0, 9, 9), None);
+        assert_eq!(indicator(true, 2, 9, 20).as_deref(), Some(" 3-11/20 "));
+    }
+
+    #[test]
+    fn wrapped_rows_count_as_display_rows() {
+        let popup = Popup {
+            lines: vec!["aaaa bbbb cccc".into(), "x".into()],
+            kind: PopupKind::Hover,
+            ..Default::default()
+        };
+        // Word wrap at 9 columns: "aaaa bbbb" / "cccc" / "x".
+        assert_eq!(content_rows(&popup, 9), 3);
+        assert_eq!(content_rows(&popup, 40), 2);
     }
 }

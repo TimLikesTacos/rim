@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use rim_core::{Area, Buffer, Diagnostic, Editor, HighlightSpan, Mode, Position, ViewInfo};
 
 pub use hit::{Hit, hit_test};
+pub use popup::rows as popup_rows;
 pub use text::{hscroll, visual_col};
 
 /// Enter raw mode + alternate screen. Installs a panic hook that restores the terminal.

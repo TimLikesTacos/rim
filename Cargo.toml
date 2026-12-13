@@ -12,7 +12,7 @@ rim-term = { path = "crates/rim-term" }
 rim-rust = { path = "crates/rim-rust" }
 anyhow = "1"
 ignore = "0.4.35"
-ratatui = { version = "0.30", default-features = false, features = ["crossterm", "underline-color", "layout-cache"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "underline-color", "layout-cache", "unstable-rendered-line-info"] }
 nucleo-matcher = "0.3"
 ropey = "1.6"
 serde = { version = "1", features = ["derive"] }

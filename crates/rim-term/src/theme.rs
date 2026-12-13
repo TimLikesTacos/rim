@@ -40,6 +40,11 @@ pub fn highlight(kind: HighlightKind) -> Style {
         HighlightKind::Module => s.fg(RED),
         HighlightKind::Operator => s.fg(CYAN),
         HighlightKind::Punctuation => s.fg(Color::Rgb(0x82, 0x89, 0x97)),
+        HighlightKind::Key => s.fg(RED),
+        HighlightKind::Heading => s.fg(BLUE).add_modifier(Modifier::BOLD),
+        HighlightKind::Emphasis => s.add_modifier(Modifier::ITALIC),
+        HighlightKind::Strong => s.add_modifier(Modifier::BOLD),
+        HighlightKind::Link => s.fg(CYAN).add_modifier(Modifier::UNDERLINED),
     }
 }
 

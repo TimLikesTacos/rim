@@ -41,7 +41,7 @@ pub enum Severity {
     Help,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Diagnostic {
     /// Absolute path of the file this diagnostic points at.
     pub path: PathBuf,

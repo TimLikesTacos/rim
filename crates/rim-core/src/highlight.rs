@@ -15,6 +15,15 @@ pub enum HighlightKind {
     Module,
     Operator,
     Punctuation,
+    /// A key in a config file (TOML, YAML).
+    Key,
+    /// A Markdown heading.
+    Heading,
+    /// Markdown `*emphasis*` and `**strong**`.
+    Emphasis,
+    Strong,
+    /// Markdown link text and URLs.
+    Link,
 }
 
 /// A highlighted run of characters on a single line.
