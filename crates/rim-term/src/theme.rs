@@ -160,6 +160,14 @@ pub fn popup_title() -> Style {
 }
 
 /// Code inside hover docs.
+/// A Markdown heading in hover docs.
+pub fn popup_heading() -> Style {
+    Style::default()
+        .bg(BAR_BG)
+        .fg(BLUE)
+        .add_modifier(Modifier::BOLD)
+}
+
 pub fn popup_code() -> Style {
     Style::default().bg(BAR_BG).fg(YELLOW)
 }

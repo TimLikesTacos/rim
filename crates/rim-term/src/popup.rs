@@ -65,6 +65,16 @@ fn styled_lines(popup: &Popup, width: usize) -> Vec<Line<'static>> {
             )));
             continue;
         }
+        if !in_code
+            && popup.kind == PopupKind::Hover
+            && let Some(text) = heading(l)
+        {
+            out.push(Line::from(Span::styled(
+                text.to_string(),
+                theme::popup_heading(),
+            )));
+            continue;
+        }
         let style = if popup.kind == PopupKind::Menu {
             theme::popup()
         } else if in_code {
@@ -77,11 +87,25 @@ fn styled_lines(popup: &Popup, width: usize) -> Vec<Line<'static>> {
     out
 }
 
-fn content_lines(popup: &Popup) -> impl Iterator<Item = &String> {
+/// The text of a Markdown heading (`## Title` -> `Title`).
+fn heading(line: &str) -> Option<&str> {
+    let rest = line.trim_start_matches('#');
+    let level = line.len() - rest.len();
+    ((1..=6).contains(&level) && (rest.is_empty() || rest.starts_with(' '))).then(|| rest.trim())
+}
+
+/// Lines as displayed (fences dropped, heading marks stripped), for sizing.
+/// Over-counts a `#` line inside a code block, which only makes the box a
+/// little wider.
+fn content_lines(popup: &Popup) -> impl Iterator<Item = &str> {
     popup
         .lines
         .iter()
         .filter(|l| !l.trim_start().starts_with("```"))
+        .map(move |l| match popup.kind {
+            PopupKind::Hover => heading(l).unwrap_or(l),
+            PopupKind::Menu => l,
+        })
 }
 
 fn wrapped_rows(popup: &Popup, width: u16) -> usize {
@@ -132,4 +156,37 @@ fn hover_area(regions: &Regions, editor: &Editor, popup: &Popup) -> Option<Rect>
     };
     let x = cx.min(screen.right().saturating_sub(w)).max(screen.x);
     (h >= 3).then_some(Rect::new(x, y, w, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markdown_headings() {
+        assert_eq!(heading("#### GitHub Workflow"), Some("GitHub Workflow"));
+        assert_eq!(heading("# Title  "), Some("Title"));
+        assert_eq!(heading("#[derive(Debug)]"), None); // an attribute, not a heading
+        assert_eq!(heading("####### too deep"), None);
+        assert_eq!(heading("plain"), None);
+
+        let popup = Popup {
+            title: "x".into(),
+            lines: [
+                "## Docs",
+                "```rust",
+                "# not a heading in code",
+                "```",
+                "text",
+            ]
+            .map(String::from)
+            .to_vec(),
+            kind: PopupKind::Hover,
+        };
+        let lines = styled_lines(&popup, 20);
+        let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        assert_eq!(text, ["Docs", "# not a heading in code", "text"]);
+        assert_eq!(lines[0].spans[0].style, theme::popup_heading());
+        assert_eq!(lines[1].spans[0].style, theme::popup_code());
+    }
 }
