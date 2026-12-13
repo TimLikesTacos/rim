@@ -107,12 +107,16 @@ pub fn draw_status(frame: &mut Frame, area: Rect, editor: &Editor, spinner: char
             theme::status_branch(),
         ));
     }
-    let sections: Vec<_> = [DiagnosticSource::Compiler, DiagnosticSource::Clippy]
-        .into_iter()
-        .map(|s| source_section(editor, s, spinner))
-        .chain(std::iter::once(test_section(editor, spinner)))
-        .filter(|s| !s.is_empty())
-        .collect();
+    let sections: Vec<_> = [
+        DiagnosticSource::Compiler,
+        DiagnosticSource::Clippy,
+        DiagnosticSource::Yaml,
+    ]
+    .into_iter()
+    .map(|s| source_section(editor, s, spinner))
+    .chain(std::iter::once(test_section(editor, spinner)))
+    .filter(|s| !s.is_empty())
+    .collect();
     for (i, section) in sections.into_iter().enumerate() {
         let sep = if i == 0 { "   " } else { " │ " };
         left.push(Span::styled(sep, theme::status_separator()));
@@ -128,7 +132,7 @@ pub fn draw_status(frame: &mut Frame, area: Rect, editor: &Editor, spinner: char
     );
 
     let ra = if editor.lsp_busy {
-        format!("ra {spinner} ")
+        format!("lsp {spinner} ")
     } else {
         String::new()
     };

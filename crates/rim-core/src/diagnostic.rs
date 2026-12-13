@@ -9,6 +9,8 @@ pub enum DiagnosticSource {
     Clippy,
     /// A failing test (`cargo test`), located at its panic.
     Test,
+    /// yaml-language-server (syntax and schema errors in YAML files).
+    Yaml,
 }
 
 impl DiagnosticSource {
@@ -18,6 +20,7 @@ impl DiagnosticSource {
             DiagnosticSource::Compiler => "rustc",
             DiagnosticSource::Clippy => "clippy",
             DiagnosticSource::Test => "test",
+            DiagnosticSource::Yaml => "yaml",
         }
     }
 }

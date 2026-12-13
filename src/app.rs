@@ -1,6 +1,6 @@
 //! The main loop: input -> keymap -> editor, background checks -> diagnostics, draw.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -11,7 +11,7 @@ use ratatui::crossterm::event::{
     self, Event, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
 };
 use rim_core::{Action, DiagnosticSource, Editor, Mode, Popup, PopupKind, Severity};
-use rim_rust::lsp::{self, LspEvent};
+use rim_rust::lsp::{self, LspEvent, Server};
 use rim_rust::{CheckKind, CheckResult, Highlighter};
 use rim_term::Hit;
 
@@ -38,10 +38,10 @@ pub struct App {
     changed_at: Option<Instant>,
     /// Run the tests once the current `cargo check` comes back clean.
     test_after_check: bool,
-    /// rust-analyzer, if it could be started.
-    lsp: Option<lsp::Client>,
-    /// Why rust-analyzer isn't available (shown when a feature needs it).
-    lsp_error: Option<String>,
+    /// Language servers, started when a file of theirs is first shown.
+    lsps: HashMap<Server, Lsp>,
+    /// Servers currently starting or indexing.
+    lsp_busy: HashSet<Server>,
     /// When the git branch was last read (it's re-read every couple of
     /// seconds, so switching branches elsewhere shows up).
     branch_read: Option<Instant>,
@@ -61,14 +61,13 @@ impl App {
             watcher: None,
             changed_at: None,
             test_after_check: false,
-            lsp: None,
-            lsp_error: None,
+            lsps: HashMap::new(),
+            lsp_busy: HashSet::new(),
             branch_read: None,
         }
     }
 
     pub fn run(mut self, terminal: &mut DefaultTerminal) -> Result<()> {
-        self.start_lsp();
         let mut last_mode = None;
         loop {
             let size = terminal.size()?;
@@ -299,123 +298,184 @@ impl App {
         self.editor.git_branch = crate::git::branch(&dir);
     }
 
-    fn start_lsp(&mut self) {
-        let Some(root) = self.project_root.clone() else {
+    /// The server for `path`, started on first use. Reports (once) why it
+    /// can't run.
+    fn ensure_lsp(&mut self, server: Server) {
+        if self.lsps.contains_key(&server) {
             return;
-        };
-        match lsp::Client::start(&root) {
-            Ok(c) => {
-                self.lsp = Some(c);
-                self.editor.lsp_busy = true;
-            }
-            Err(e) => self.lsp_error = Some(format!("can't start rust-analyzer: {e}")),
         }
+        let root = match server {
+            Server::RustAnalyzer => self.project_root.clone(),
+            Server::Yaml => Some(
+                self.project_root
+                    .clone()
+                    .unwrap_or_else(|| self.editor.tree.root.clone()),
+            ),
+        };
+        let lsp = match root {
+            None => Lsp::Failed("not inside a cargo project".into()),
+            Some(root) => match lsp::Client::start(server, &root) {
+                Ok(c) => {
+                    self.lsp_busy.insert(server);
+                    Lsp::Running(c)
+                }
+                Err(e) => {
+                    let why = if e.kind() == std::io::ErrorKind::NotFound {
+                        format!(
+                            "{} isn't installed ({})",
+                            server.name(),
+                            server.install_hint()
+                        )
+                    } else {
+                        format!("can't start {}: {e}", server.name())
+                    };
+                    self.editor.info(why.clone());
+                    Lsp::Failed(why)
+                }
+            },
+        };
+        self.lsps.insert(server, lsp);
     }
 
-    /// Keep rust-analyzer's copy of visible Rust files current and handle
-    /// whatever it sent back.
+    /// Keep each server's copy of the visible files current and handle
+    /// whatever the servers sent back.
     fn poll_lsp(&mut self) {
-        let Some(client) = &mut self.lsp else { return };
-        let mut failed = None;
-        for view in self.editor.views() {
-            let buffer = view.buffer;
-            let Some(path) = buffer
-                .path()
-                .filter(|p| p.extension().is_some_and(|e| e == "rs"))
-            else {
+        let visible: Vec<(Server, PathBuf, u64, _)> = self
+            .editor
+            .views()
+            .into_iter()
+            .filter_map(|v| {
+                let path = v.buffer.path()?;
+                let server = lsp::Server::for_path(path)?;
+                Some((
+                    server,
+                    path.to_path_buf(),
+                    v.buffer.version(),
+                    v.buffer.text().clone(),
+                ))
+            })
+            .collect();
+        for (server, ..) in &visible {
+            self.ensure_lsp(*server);
+        }
+        for server in Server::ALL {
+            let Some(Lsp::Running(client)) = self.lsps.get_mut(&server) else {
                 continue;
             };
-            if let Err(e) = client.sync(path, buffer.version(), buffer.text()) {
-                failed = Some(e.to_string());
-            }
-        }
-        let events = client.poll();
-        if let Some(e) = failed {
-            self.lsp_died(format!("rust-analyzer: {e}"));
-            return;
-        }
-        for event in events {
-            match event {
-                LspEvent::Hover(Some(text)) => {
-                    self.editor.popup = Some(Popup {
-                        title: self
-                            .editor
-                            .word_under_cursor()
-                            .unwrap_or_else(|| "docs".into()),
-                        lines: text.lines().map(String::from).collect(),
-                        kind: PopupKind::Hover,
-                    });
-                }
-                LspEvent::Hover(None) => self.editor.info("no docs here"),
-                LspEvent::Rename(files) if files.is_empty() => {
-                    self.editor.error("nothing to rename here")
-                }
-                LspEvent::Rename(files) => self.editor.apply(Action::ApplyEdits(files)),
-                LspEvent::Error(e) => self.editor.error(e),
-                LspEvent::Busy(b) => self.editor.lsp_busy = b,
-                LspEvent::Exited => {
-                    self.lsp_died("rust-analyzer stopped".into());
-                    return;
+            let mut failed = None;
+            for (_, path, version, text) in visible.iter().filter(|v| v.0 == server) {
+                if let Err(e) = client.sync(path, *version, text) {
+                    failed = Some(e.to_string());
                 }
             }
+            let events = client.poll();
+            if let Some(e) = failed {
+                self.lsp_died(server, format!("{}: {e}", server.name()));
+                continue;
+            }
+            for event in events {
+                self.on_lsp_event(server, event);
+            }
+        }
+        self.editor.lsp_busy = !self.lsp_busy.is_empty();
+    }
+
+    fn on_lsp_event(&mut self, server: Server, event: LspEvent) {
+        match event {
+            LspEvent::Hover(Some(text)) => {
+                self.editor.popup = Some(Popup {
+                    title: self
+                        .editor
+                        .word_under_cursor()
+                        .unwrap_or_else(|| "docs".into()),
+                    lines: text.lines().map(String::from).collect(),
+                    kind: PopupKind::Hover,
+                });
+            }
+            LspEvent::Hover(None) => self.editor.info("no docs here"),
+            LspEvent::Rename(files) if files.is_empty() => {
+                self.editor.error("nothing to rename here")
+            }
+            LspEvent::Rename(files) => self.editor.apply(Action::ApplyEdits(files)),
+            LspEvent::Diagnostics(path, source, diagnostics) => {
+                self.editor
+                    .diagnostics
+                    .retain(|d| !(d.path == path && d.source == source));
+                self.editor.diagnostics.extend(diagnostics);
+            }
+            LspEvent::Error(e) => self.editor.error(e),
+            LspEvent::Busy(true) => {
+                self.lsp_busy.insert(server);
+            }
+            LspEvent::Busy(false) => {
+                self.lsp_busy.remove(&server);
+            }
+            LspEvent::Exited => self.lsp_died(server, format!("{} stopped", server.name())),
         }
     }
 
-    fn lsp_died(&mut self, why: String) {
-        self.lsp = None;
-        self.editor.lsp_busy = false;
-        self.editor.error(why.clone());
-        self.lsp_error = Some(why);
+    fn lsp_died(&mut self, server: Server, why: String) {
+        self.lsps.insert(server, Lsp::Failed(why.clone()));
+        self.lsp_busy.remove(&server);
+        if server == Server::Yaml {
+            // Stale once nothing keeps them current.
+            self.editor
+                .diagnostics
+                .retain(|d| d.source != DiagnosticSource::Yaml);
+        }
+        self.editor.error(why);
     }
 
-    /// The client, or an explanation (as an error message) of why there isn't one.
-    fn lsp_ready(&mut self) -> Option<&mut lsp::Client> {
-        match &self.lsp {
-            None => {
-                let why = self
-                    .lsp_error
-                    .clone()
-                    .unwrap_or_else(|| "not inside a cargo project".into());
+    /// The active file, its server's client and the cursor; or None after
+    /// saying (as a message) why that isn't possible.
+    fn lsp_for_active(
+        &mut self,
+        what: &str,
+    ) -> Option<(&mut lsp::Client, PathBuf, rim_core::Position)> {
+        let cursor = self.editor.cursor;
+        let Some(path) = self.editor.buffer.path().map(PathBuf::from) else {
+            self.editor.error(format!("{what} needs a saved file"));
+            return None;
+        };
+        let Some(server) = Server::for_path(&path) else {
+            self.editor
+                .error(format!("{what} works in .rs and .yaml files"));
+            return None;
+        };
+        self.ensure_lsp(server);
+        match self.lsps.get_mut(&server) {
+            Some(Lsp::Running(c)) if c.is_ready() => Some((c, path, cursor)),
+            Some(Lsp::Running(_)) => {
+                self.editor
+                    .info(format!("{} is still starting…", server.name()));
+                None
+            }
+            Some(Lsp::Failed(why)) => {
+                let why = why.clone();
                 self.editor.error(why);
                 None
             }
-            Some(c) if !c.is_ready() => {
-                self.editor.info("rust-analyzer is still starting…");
-                None
-            }
-            Some(_) => self.lsp.as_mut(),
+            None => None,
         }
     }
 
     fn hover(&mut self) {
-        let (path, pos) = (
-            self.editor.buffer.path().map(PathBuf::from),
-            self.editor.cursor,
-        );
-        let Some(path) = path else {
-            return self.editor.error("hover needs a saved .rs file");
-        };
-        let Some(client) = self.lsp_ready() else {
+        let Some((client, path, pos)) = self.lsp_for_active("hover") else {
             return;
         };
+        let server = client.server();
         if let Err(e) = client.hover(&path, pos) {
-            self.lsp_died(format!("rust-analyzer: {e}"));
+            self.lsp_died(server, format!("{}: {e}", server.name()));
         }
     }
 
     fn rename(&mut self, new_name: &str) {
-        let (path, pos) = (
-            self.editor.buffer.path().map(PathBuf::from),
-            self.editor.cursor,
-        );
-        let Some(path) = path else {
-            return self.editor.error("rename needs a saved .rs file");
-        };
-        let Some(client) = self.lsp_ready() else {
+        let Some((client, path, pos)) = self.lsp_for_active("rename") else {
             return;
         };
+        let server = client.server();
         if let Err(e) = client.rename(&path, pos, new_name) {
-            self.lsp_died(format!("rust-analyzer: {e}"));
+            self.lsp_died(server, format!("{}: {e}", server.name()));
         }
     }
 
@@ -492,6 +552,7 @@ impl App {
             DiagnosticSource::Compiler => "check",
             DiagnosticSource::Clippy => "clippy",
             DiagnosticSource::Test => "test",
+            DiagnosticSource::Yaml => "yaml",
         };
         if let Some(e) = r.error {
             self.test_after_check &= source != DiagnosticSource::Compiler;
@@ -561,4 +622,10 @@ fn leader_popup() -> Popup {
             .collect(),
         kind: PopupKind::Menu,
     }
+}
+
+/// A language server, or why there isn't one (said once, then on use).
+enum Lsp {
+    Running(lsp::Client),
+    Failed(String),
 }

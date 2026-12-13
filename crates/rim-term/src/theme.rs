@@ -47,9 +47,10 @@ pub fn diagnostic_color(source: DiagnosticSource, severity: Severity) -> Color {
     match (source, severity) {
         (DiagnosticSource::Clippy, _) => CLIPPY,
         (DiagnosticSource::Test, _) => TEST,
-        (DiagnosticSource::Compiler, Severity::Error) => ERROR,
-        (DiagnosticSource::Compiler, Severity::Warning) => WARNING,
-        (DiagnosticSource::Compiler, _) => NOTE,
+        // YAML errors only show in YAML files: no clash with rustc's colours.
+        (DiagnosticSource::Compiler | DiagnosticSource::Yaml, Severity::Error) => ERROR,
+        (DiagnosticSource::Compiler | DiagnosticSource::Yaml, Severity::Warning) => WARNING,
+        (DiagnosticSource::Compiler | DiagnosticSource::Yaml, _) => NOTE,
     }
 }
 
@@ -189,7 +190,7 @@ pub fn status_mode(mode: Mode) -> Style {
 /// Source label in the status line (`rustc` / `clippy`).
 pub fn status_source(source: DiagnosticSource) -> Style {
     let fg = match source {
-        DiagnosticSource::Compiler => FG,
+        DiagnosticSource::Compiler | DiagnosticSource::Yaml => FG,
         DiagnosticSource::Clippy => CLIPPY,
         DiagnosticSource::Test => TEST,
     };

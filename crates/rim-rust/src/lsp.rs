@@ -1,11 +1,14 @@
-//! A small rust-analyzer client: hover and rename.
+//! A small language-server client: rust-analyzer for Rust, and
+//! yaml-language-server for YAML (CI workflows and the like). Hover, rename,
+//! and for YAML its diagnostics (rust-analyzer's are left out: rim runs cargo
+//! itself and keeps rustc and clippy distinct).
 //!
-//! rust-analyzer runs as a child process speaking JSON-RPC over stdio. A
-//! reader thread parses its messages into a channel; [`Client::poll`] turns
-//! them into [`LspEvent`]s on the UI thread, so nothing ever blocks the editor.
+//! Each server runs as a child process speaking JSON-RPC over stdio. A reader
+//! thread parses its messages into a channel; [`Client::poll`] turns them
+//! into [`LspEvent`]s on the UI thread, so nothing ever blocks the editor.
 //!
-//! Positions use the UTF-32 encoding (char columns), the same as rim's
-//! `Position`, so no conversion is needed.
+//! rim's columns count chars (UTF-32). Servers that only speak UTF-16 get
+//! columns converted using the text last sent to them.
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
@@ -13,9 +16,95 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 
-use rim_core::{FileEdit, Position, TextEdit};
+use rim_core::{Diagnostic, DiagnosticSource, FileEdit, Position, Severity, TextEdit};
 use ropey::Rope;
 use serde_json::{Value, json};
+
+/// The language servers rim knows. Hardcoded on purpose: one per file type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Server {
+    RustAnalyzer,
+    Yaml,
+}
+
+impl Server {
+    pub const ALL: [Server; 2] = [Server::RustAnalyzer, Server::Yaml];
+
+    /// The server for a file, by extension.
+    pub fn for_path(path: &Path) -> Option<Server> {
+        match path.extension()?.to_str()? {
+            "rs" => Some(Server::RustAnalyzer),
+            "yaml" | "yml" => Some(Server::Yaml),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Server::RustAnalyzer => "rust-analyzer",
+            Server::Yaml => "yaml-language-server",
+        }
+    }
+
+    /// How to install it, for the "can't start" message.
+    pub fn install_hint(self) -> &'static str {
+        match self {
+            Server::RustAnalyzer => "rustup component add rust-analyzer",
+            Server::Yaml => "npm install -g yaml-language-server",
+        }
+    }
+
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            Server::RustAnalyzer => &[],
+            Server::Yaml => &["--stdio"],
+        }
+    }
+
+    fn language_id(self) -> &'static str {
+        match self {
+            Server::RustAnalyzer => "rust",
+            Server::Yaml => "yaml",
+        }
+    }
+
+    fn init_options(self) -> Value {
+        match self {
+            Server::RustAnalyzer => json!({
+                // rim runs cargo check/clippy itself; don't build twice.
+                "checkOnSave": false,
+                // Own target dir, so it never waits on rim's cargo lock.
+                "cargo": { "targetDir": true },
+            }),
+            Server::Yaml => json!({}),
+        }
+    }
+
+    /// Answers to `workspace/configuration`, by section.
+    fn settings(self) -> Value {
+        match self {
+            Server::RustAnalyzer => Value::Null,
+            // Schemas from schemastore.org: GitHub workflows, docker-compose,
+            // dependabot, ... are recognised by file name.
+            Server::Yaml => json!({ "yaml": {
+                "validate": true,
+                "hover": true,
+                "completion": false,
+                "format": { "enable": false },
+                "schemaStore": { "enable": true },
+            }}),
+        }
+    }
+
+    /// Where its diagnostics go, if rim shows them.
+    fn diagnostic_source(self) -> Option<DiagnosticSource> {
+        match self {
+            // rustc/clippy come from rim's own cargo runs, kept distinct.
+            Server::RustAnalyzer => None,
+            Server::Yaml => Some(DiagnosticSource::Yaml),
+        }
+    }
+}
 
 /// Something the editor should react to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,9 +113,12 @@ pub enum LspEvent {
     Hover(Option<String>),
     /// Edits for a rename, per file.
     Rename(Vec<FileEdit>),
-    /// A request failed, or rust-analyzer said something worth showing.
+    /// The server's current diagnostics for one file, replacing earlier
+    /// ones from that source.
+    Diagnostics(PathBuf, DiagnosticSource, Vec<Diagnostic>),
+    /// A request failed, or the server said something worth showing.
     Error(String),
-    /// rust-analyzer is busy (starting, indexing) or idle again.
+    /// The server is busy (starting, indexing) or idle again.
     Busy(bool),
     /// The server went away.
     Exited,
@@ -39,7 +131,17 @@ enum Pending {
     Rename,
 }
 
+/// A document the server has open.
+struct OpenDoc {
+    lsp_version: i64,
+    /// `Buffer::version()` last sent.
+    sent: u64,
+    /// The text as sent, for converting UTF-16 columns.
+    text: Rope,
+}
+
 pub struct Client {
+    server: Server,
     child: Child,
     stdin: ChildStdin,
     rx: Receiver<Value>,
@@ -47,16 +149,18 @@ pub struct Client {
     pending: HashMap<i64, Pending>,
     /// Initialized and accepting document requests.
     ready: bool,
-    /// Open documents: path -> (LSP version, buffer version sent).
-    open: HashMap<PathBuf, (i64, u64)>,
+    /// Columns are UTF-16 code units (else chars).
+    utf16: bool,
+    open: HashMap<PathBuf, OpenDoc>,
     /// Active `$/progress` tokens (indexing etc.).
     progress: usize,
 }
 
 impl Client {
-    /// Start rust-analyzer for the workspace at `root`.
-    pub fn start(root: &Path) -> io::Result<Self> {
-        let mut child = Command::new("rust-analyzer")
+    /// Start `server` for the workspace at `root`.
+    pub fn start(server: Server, root: &Path) -> io::Result<Self> {
+        let mut child = Command::new(server.name())
+            .args(server.args())
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -83,12 +187,14 @@ impl Client {
         });
 
         let mut client = Self {
+            server,
             child,
             stdin,
             rx,
             next_id: 0,
             pending: HashMap::new(),
             ready: false,
+            utf16: true,
             open: HashMap::new(),
             progress: 0,
         };
@@ -96,24 +202,27 @@ impl Client {
             "processId": std::process::id(),
             "rootUri": path_to_uri(root),
             "capabilities": {
-                "general": { "positionEncodings": ["utf-32"] },
+                "general": { "positionEncodings": ["utf-32", "utf-16"] },
                 "window": { "workDoneProgress": true },
                 "textDocument": {
                     "hover": { "contentFormat": ["markdown", "plaintext"] },
                     "rename": { "prepareSupport": false },
                     "synchronization": { "didSave": false },
+                    "publishDiagnostics": { "relatedInformation": false },
                 },
-                "workspace": { "workspaceEdit": { "documentChanges": true } },
+                "workspace": {
+                    "workspaceEdit": { "documentChanges": true },
+                    "configuration": true,
+                },
             },
-            "initializationOptions": {
-                // rim runs cargo check/clippy itself; don't build twice.
-                "checkOnSave": false,
-                // Own target dir, so it never waits on rim's cargo lock.
-                "cargo": { "targetDir": true },
-            },
+            "initializationOptions": server.init_options(),
         });
         client.request("initialize", params, Pending::Initialize)?;
         Ok(client)
+    }
+
+    pub fn server(&self) -> Server {
+        self.server
     }
 
     pub fn is_ready(&self) -> bool {
@@ -127,42 +236,48 @@ impl Client {
             return Ok(());
         }
         let uri = path_to_uri(path);
-        match self.open.get_mut(path) {
-            Some((_, sent)) if *sent == version => Ok(()),
-            Some((lsp_version, sent)) => {
-                *lsp_version += 1;
-                *sent = version;
-                let v = *lsp_version;
-                self.notify(
+        let msg = match self.open.get_mut(path) {
+            Some(doc) if doc.sent == version => return Ok(()),
+            Some(doc) => {
+                doc.lsp_version += 1;
+                doc.sent = version;
+                doc.text = text.clone();
+                (
                     "textDocument/didChange",
                     json!({
-                        "textDocument": { "uri": uri, "version": v },
+                        "textDocument": { "uri": uri, "version": doc.lsp_version },
                         "contentChanges": [{ "text": full_text(text) }],
                     }),
                 )
             }
             None => {
-                self.open.insert(path.to_path_buf(), (1, version));
-                self.notify(
+                let doc = OpenDoc {
+                    lsp_version: 1,
+                    sent: version,
+                    text: text.clone(),
+                };
+                self.open.insert(path.to_path_buf(), doc);
+                (
                     "textDocument/didOpen",
-                    json!({
-                        "textDocument": { "uri": uri, "languageId": "rust", "version": 1, "text": full_text(text) },
-                    }),
+                    json!({ "textDocument": {
+                        "uri": uri,
+                        "languageId": self.server.language_id(),
+                        "version": 1,
+                        "text": full_text(text),
+                    }}),
                 )
             }
-        }
+        };
+        self.notify(msg.0, msg.1)
     }
 
     pub fn hover(&mut self, path: &Path, pos: Position) -> io::Result<()> {
-        self.request(
-            "textDocument/hover",
-            position_params(path, pos),
-            Pending::Hover,
-        )
+        let params = self.position_params(path, pos);
+        self.request("textDocument/hover", params, Pending::Hover)
     }
 
     pub fn rename(&mut self, path: &Path, pos: Position, new_name: &str) -> io::Result<()> {
-        let mut params = position_params(path, pos);
+        let mut params = self.position_params(path, pos);
         params["newName"] = json!(new_name);
         self.request("textDocument/rename", params, Pending::Rename)
     }
@@ -189,8 +304,19 @@ impl Client {
             (Some(method), Some(id)) => {
                 let result = match method {
                     "workspace/configuration" => {
-                        let n = msg["params"]["items"].as_array().map_or(0, Vec::len);
-                        Value::Array(vec![Value::Null; n])
+                        let settings = self.server.settings();
+                        let items = msg["params"]["items"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default();
+                        Value::Array(
+                            items
+                                .iter()
+                                .map(|item| {
+                                    setting(&settings, item["section"].as_str().unwrap_or(""))
+                                })
+                                .collect(),
+                        )
                     }
                     _ => Value::Null,
                 };
@@ -202,32 +328,38 @@ impl Client {
                     return;
                 };
                 if let Some(err) = msg.get("error") {
-                    let text = err["message"]
-                        .as_str()
-                        .unwrap_or("request failed")
-                        .to_string();
-                    events.push(LspEvent::Error(text));
+                    let text = err["message"].as_str().unwrap_or("request failed");
+                    events.push(LspEvent::Error(format!("{}: {text}", self.server.name())));
                     return;
                 }
                 let result = &msg["result"];
                 match kind {
                     Pending::Initialize => {
-                        let encoding = result["capabilities"]["positionEncoding"]
-                            .as_str()
-                            .unwrap_or("utf-16");
-                        if encoding != "utf-32" {
-                            events.push(LspEvent::Error(format!(
-                                "rust-analyzer uses {encoding} positions; rim needs utf-32 (update rust-analyzer)"
-                            )));
-                            return;
-                        }
+                        let encoding = result["capabilities"]["positionEncoding"].as_str();
+                        self.utf16 = encoding != Some("utf-32");
                         let _ = self.notify("initialized", json!({}));
+                        let settings = self.server.settings();
+                        if !settings.is_null() {
+                            let _ = self.notify(
+                                "workspace/didChangeConfiguration",
+                                json!({ "settings": settings }),
+                            );
+                        }
                         self.ready = true;
                         // Busy from here on only while it reports progress.
                         events.push(LspEvent::Busy(self.progress > 0));
                     }
                     Pending::Hover => events.push(LspEvent::Hover(hover_text(result))),
-                    Pending::Rename => events.push(LspEvent::Rename(workspace_edit(result))),
+                    Pending::Rename => {
+                        let mut files = workspace_edit(result);
+                        for f in &mut files {
+                            for e in &mut f.edits {
+                                e.start = self.rim_position(&f.path, e.start);
+                                e.end = self.rim_position(&f.path, e.end);
+                            }
+                        }
+                        events.push(LspEvent::Rename(files));
+                    }
                 }
             }
             (None, None) => {}
@@ -248,13 +380,82 @@ impl Client {
                     events.push(LspEvent::Busy(busy));
                 }
             }
+            "textDocument/publishDiagnostics" => {
+                let Some(source) = self.server.diagnostic_source() else {
+                    return;
+                };
+                let Some(path) = params["uri"].as_str().and_then(uri_to_path) else {
+                    return;
+                };
+                let diagnostics = params["diagnostics"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|d| self.diagnostic(&path, source, d))
+                    .collect();
+                events.push(LspEvent::Diagnostics(path, source, diagnostics));
+            }
             // Type 1 = error. Everything else is chatter.
             "window/showMessage" if params["type"].as_i64() == Some(1) => {
                 let text = params["message"].as_str().unwrap_or_default();
-                events.push(LspEvent::Error(format!("rust-analyzer: {text}")));
+                events.push(LspEvent::Error(format!("{}: {text}", self.server.name())));
             }
             _ => {}
         }
+    }
+
+    fn diagnostic(&self, path: &Path, source: DiagnosticSource, d: &Value) -> Option<Diagnostic> {
+        let start = lsp_position(&d["range"]["start"])?;
+        let end = lsp_position(&d["range"]["end"])?;
+        let code = match &d["code"] {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        };
+        Some(Diagnostic {
+            path: path.to_path_buf(),
+            start: self.rim_position(path, start),
+            end: self.rim_position(path, end),
+            severity: match d["severity"].as_i64() {
+                Some(1) | None => Severity::Error,
+                Some(2) => Severity::Warning,
+                Some(3) => Severity::Note,
+                _ => Severity::Help,
+            },
+            source,
+            code,
+            message: d["message"].as_str()?.to_string(),
+        })
+    }
+
+    fn position_params(&self, path: &Path, pos: Position) -> Value {
+        let pos = self.lsp_column(path, pos);
+        json!({
+            "textDocument": { "uri": path_to_uri(path) },
+            "position": { "line": pos.line, "character": pos.col },
+        })
+    }
+
+    /// rim's char column to the server's column.
+    fn lsp_column(&self, path: &Path, pos: Position) -> Position {
+        match self.line(path, pos.line) {
+            Some(line) if self.utf16 => Position::new(pos.line, utf16_col(line, pos.col)),
+            _ => pos,
+        }
+    }
+
+    /// The server's column to rim's char column.
+    fn rim_position(&self, path: &Path, pos: Position) -> Position {
+        match self.line(path, pos.line) {
+            Some(line) if self.utf16 => Position::new(pos.line, char_col(line, pos.col)),
+            _ => pos,
+        }
+    }
+
+    /// A line of the text last sent for `path`, if the server has it open.
+    fn line(&self, path: &Path, line: usize) -> Option<ropey::RopeSlice<'_>> {
+        let text = &self.open.get(path)?.text;
+        (line < text.len_lines()).then(|| text.line(line))
     }
 
     fn request(&mut self, method: &str, params: Value, kind: Pending) -> io::Result<()> {
@@ -280,6 +481,40 @@ impl Drop for Client {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// `section` ("yaml", "yaml.format", or "" for everything) out of `settings`.
+fn setting(settings: &Value, section: &str) -> Value {
+    section
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .try_fold(settings, |v, key| v.get(key))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+/// UTF-16 code units before char column `col`.
+fn utf16_col(line: ropey::RopeSlice, col: usize) -> usize {
+    line.chars().take(col).map(char::len_utf16).sum()
+}
+
+/// The char column at `units` UTF-16 code units (rounding down inside a
+/// surrogate pair).
+fn char_col(line: ropey::RopeSlice, units: usize) -> usize {
+    let mut seen = 0;
+    line.chars()
+        .take_while(|c| {
+            seen += c.len_utf16();
+            seen <= units
+        })
+        .count()
+}
+
+fn lsp_position(p: &Value) -> Option<Position> {
+    Some(Position::new(
+        p["line"].as_u64()? as usize,
+        p["character"].as_u64()? as usize,
+    ))
 }
 
 /// One `Content-Length`-framed JSON message, or None at EOF.
@@ -313,13 +548,6 @@ fn full_text(text: &Rope) -> String {
     let mut s = text.to_string();
     s.push('\n');
     s
-}
-
-fn position_params(path: &Path, pos: Position) -> Value {
-    json!({
-        "textDocument": { "uri": path_to_uri(path) },
-        "position": { "line": pos.line, "character": pos.col },
-    })
 }
 
 /// Markdown from any of the hover content shapes.
@@ -380,15 +608,9 @@ fn workspace_edit(result: &Value) -> Vec<FileEdit> {
 }
 
 fn text_edit(v: &Value) -> Option<TextEdit> {
-    let pos = |p: &Value| {
-        Some(Position::new(
-            p["line"].as_u64()? as usize,
-            p["character"].as_u64()? as usize,
-        ))
-    };
     Some(TextEdit {
-        start: pos(&v["range"]["start"])?,
-        end: pos(&v["range"]["end"])?,
+        start: lsp_position(&v["range"]["start"])?,
+        end: lsp_position(&v["range"]["end"])?,
         new_text: v["newText"].as_str()?.to_string(),
     })
 }
@@ -424,6 +646,37 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utf16_columns() {
+        let rope = Rope::from_str("a😀b: é\n");
+        let line = rope.line(0);
+        // 😀 is two UTF-16 units, é one.
+        assert_eq!(utf16_col(line, 2), 3);
+        assert_eq!(char_col(line, 3), 2);
+        assert_eq!(char_col(line, 2), 1); // inside the pair: round down
+        for col in 0..6 {
+            assert_eq!(char_col(line, utf16_col(line, col)), col);
+        }
+    }
+
+    #[test]
+    fn settings_by_section() {
+        let s = Server::Yaml.settings();
+        assert_eq!(setting(&s, "yaml.schemaStore.enable"), json!(true));
+        assert_eq!(setting(&s, "yaml")["validate"], json!(true));
+        assert_eq!(setting(&s, ""), s);
+        assert_eq!(setting(&s, "editor"), Value::Null);
+        assert_eq!(
+            Server::for_path(Path::new(".github/workflows/ci.yml")),
+            Some(Server::Yaml)
+        );
+        assert_eq!(
+            Server::for_path(Path::new("src/main.rs")),
+            Some(Server::RustAnalyzer)
+        );
+        assert_eq!(Server::for_path(Path::new("Cargo.toml")), None);
+    }
 
     #[test]
     fn uri_round_trip() {

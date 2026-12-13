@@ -12,4 +12,4 @@ user. Work through unchecked items and tick them (`- [x]`) when done.
 - [x] there is cursor flickering occuring when saving and cargo clippy and check are running. This is annoying and shouldn't happen. the cursor appears on the status tree _(2026-12-13 01:27 UTC)_
 - [x] git branch should show in the status bar _(2026-12-13 01:28 UTC)_
 - [x] i would like a way to quickly cycle to the next test failure or compiler error _(2026-12-13 01:28 UTC)_
-- [ ] support yaml lsp _(2026-12-13 01:29 UTC)_
+- [x] support yaml lsp _(2026-12-13 01:29 UTC)_

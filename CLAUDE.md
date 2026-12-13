@@ -1,6 +1,7 @@
 # rim
 
-A small, opinionated, terminal code editor for **Rust only**. Modal like vim
+A small, opinionated, terminal code editor for **Rust** (and the files Rust
+projects live with: Cargo.toml, CI YAML, Markdown...). Modal like vim
 (normal/insert/visual, `:w`, `:q`, `dd`, `gg`...) but without vimscript,
 plugin managers, or a config language. Config is one small TOML file
 (`rim.toml` in the project, else `~/.config/rim/config.toml`) and every key
@@ -8,7 +9,10 @@ has a sane default.
 
 ## Principles
 - Opinionated over configurable. Don't add an option when a good default will do.
-- Rust-only. Don't abstract over languages; hardcode Rust when it's simpler.
+- Rust-focused. Rust is a scope, not a hard rule: support for files Rust devs
+  routinely touch (YAML, TOML, Markdown) is in scope; general-purpose language
+  support is not. Hardcode per file type rather than building a language
+  abstraction.
 - Common-sense names for `:` commands (`:check`, `:clippy`), never `vim_foo::bar`.
 - Errors are loud: a bad config key or unknown command is an error message, never silently ignored.
 
@@ -17,7 +21,7 @@ has a sane default.
 |---|---|
 | `crates/rim-core` | Buffer (ropey), cursor/motions, `Editor` state, `Action`, undo, config, shared types (`Diagnostic`, `HighlightSpan`). No terminal, no subprocesses. |
 | `crates/rim-term` | Rendering with ratatui. Reads `&Editor`, never mutates it. |
-| `crates/rim-rust` | tree-sitter highlighting, `cargo check` / `clippy` / `test` results, rust-analyzer client (hover, rename). Later rustfmt. |
+| `crates/rim-rust` | tree-sitter highlighting, `cargo check` / `clippy` / `test` results, LSP client: rust-analyzer (hover, rename) and yaml-language-server (hover, diagnostics). Later rustfmt. |
 | `src/` (bin `rim`) | Keymap (`keymap.rs`), `:` commands (`commands.rs`), event loop (`app.rs`). Glue only. |
 
 Data flow: key → `keymap` → `Action` → `Editor::apply`. Background checks send
