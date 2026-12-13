@@ -191,6 +191,8 @@ pub struct Editor {
     pub sidebar_height: usize,
     /// Floating box (leader menu, hover docs), if one is open.
     pub popup: Option<Popup>,
+    /// rust-analyzer is starting or indexing (status line spinner).
+    pub lsp_busy: bool,
 }
 
 impl Editor {
@@ -233,6 +235,7 @@ impl Editor {
             text_area: Area::new(0, 0, 80, 24),
             sidebar_height: 1,
             popup: None,
+            lsp_busy: false,
         }
     }
 
@@ -427,6 +430,7 @@ impl Editor {
             Action::ProblemsSelect(i) => {
                 self.problems.selected = i.min(self.diagnostics.len().saturating_sub(1));
             }
+            Action::ApplyEdits(files) => self.apply_file_edits(files),
             Action::CommandPrefill(text) => {
                 self.set_mode(Mode::Command);
                 self.command_line = text;
@@ -562,6 +566,78 @@ impl Editor {
         std::iter::once(&self.buffer)
             .chain(self.hidden.iter().map(|d| &d.buffer))
             .filter_map(Buffer::path)
+    }
+
+    /// The identifier (letters, digits, `_`) under or right before the cursor.
+    pub fn word_under_cursor(&self) -> Option<String> {
+        let line: Vec<char> = self.buffer.line_string(self.cursor.line).chars().collect();
+        let is_word = |c: &char| c.is_alphanumeric() || *c == '_';
+        let mut col = self.cursor.col.min(line.len());
+        if !line.get(col).is_some_and(is_word) && col > 0 && line.get(col - 1).is_some_and(is_word)
+        {
+            col -= 1;
+        }
+        if !line.get(col).is_some_and(is_word) {
+            return None;
+        }
+        let start = line[..col]
+            .iter()
+            .rposition(|c| !is_word(c))
+            .map_or(0, |i| i + 1);
+        let end = line[col..]
+            .iter()
+            .position(|c| !is_word(c))
+            .map_or(line.len(), |i| col + i);
+        Some(line[start..end].iter().collect())
+    }
+
+    /// Apply edits across files. Open files change in place (one undo step
+    /// each); others are opened in the background. Nothing is saved.
+    fn apply_file_edits(&mut self, files: Vec<crate::textedit::FileEdit>) {
+        let mut changed = 0;
+        let mut count = 0;
+        let mut failed = Vec::new();
+        for f in files {
+            let path = std::path::absolute(&f.path).unwrap_or(f.path);
+            count += f.edits.len();
+            if self.buffer.path() == Some(path.as_path()) {
+                crate::textedit::apply(&mut self.buffer, &f.edits);
+            } else if let Some(d) = self
+                .hidden
+                .iter_mut()
+                .find(|d| d.buffer.path() == Some(path.as_path()))
+            {
+                d.undo_stack.push(Snapshot {
+                    text: d.buffer.text().clone(),
+                    cursor: d.cursor,
+                    version: d.buffer.version(),
+                });
+                d.redo_stack.clear();
+                crate::textedit::apply(&mut d.buffer, &f.edits);
+            } else {
+                match Buffer::open(&path) {
+                    Ok(b) => {
+                        let mut doc = Document::new(b, self.next_doc_id);
+                        self.next_doc_id += 1;
+                        crate::textedit::apply(&mut doc.buffer, &f.edits);
+                        self.hidden.push(doc);
+                    }
+                    Err(e) => {
+                        failed.push(format!("{}: {e}", path.display()));
+                        continue;
+                    }
+                }
+            }
+            changed += 1;
+        }
+        self.clamp_cursor();
+        if failed.is_empty() {
+            self.info(format!(
+                "{count} edit(s) in {changed} file(s), not saved yet (:wa)"
+            ));
+        } else {
+            self.error(format!("some edits failed: {}", failed.join(", ")));
+        }
     }
 
     /// True if any open file has unsaved changes.

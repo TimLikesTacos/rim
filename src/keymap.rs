@@ -227,6 +227,7 @@ impl Keymap {
             'u' => return self.counted(Undo),
             'n' => return self.counted(SearchNext),
             'N' => return self.counted(SearchPrev),
+            'K' => return Outcome::Submit("hover".into()),
             'v' => vec![SetMode(Mode::Visual)],
             'V' => vec![SetMode(Mode::VisualLine)],
             ':' => vec![SetMode(Mode::Command)],

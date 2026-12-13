@@ -28,7 +28,7 @@ pub fn draw(frame: &mut Frame, regions: &Regions, editor: &Editor, popup: &Popup
         ))
         .style(theme::popup());
     let inner_rows = area.height.saturating_sub(2) as usize;
-    let lines = styled_lines(popup);
+    let lines = styled_lines(popup, area.width.saturating_sub(2) as usize);
     frame.render_widget(Clear, area);
     frame.render_widget(
         Paragraph::new(lines)
@@ -49,12 +49,20 @@ pub fn draw(frame: &mut Frame, regions: &Regions, editor: &Editor, popup: &Popup
 }
 
 /// Fenced code blocks (```) lose their fences and get a code colour.
-fn styled_lines(popup: &Popup) -> Vec<Line<'static>> {
+fn styled_lines(popup: &Popup, width: usize) -> Vec<Line<'static>> {
     let mut in_code = false;
     let mut out = Vec::new();
     for l in &popup.lines {
         if l.trim_start().starts_with("```") {
             in_code = !in_code;
+            continue;
+        }
+        // Markdown rule (rust-analyzer puts one between signature and docs).
+        if !in_code && l.trim() == "---" {
+            out.push(Line::from(Span::styled(
+                "─".repeat(width),
+                theme::popup_border(),
+            )));
             continue;
         }
         let style = if popup.kind == PopupKind::Menu {

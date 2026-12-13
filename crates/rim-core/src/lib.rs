@@ -10,6 +10,7 @@ pub mod editor;
 pub mod highlight;
 pub mod layout;
 pub mod mode;
+pub mod textedit;
 pub mod tree;
 
 pub use action::{Action, Motion};
@@ -22,4 +23,5 @@ pub use editor::{
 pub use highlight::{HighlightKind, HighlightSpan};
 pub use layout::{Area, Direction, Layout, SplitDir};
 pub use mode::Mode;
+pub use textedit::{FileEdit, TextEdit};
 pub use tree::{FileTree, FindMatch, Finder, TreeEntry};

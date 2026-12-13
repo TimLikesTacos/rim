@@ -121,11 +121,18 @@ pub fn draw_status(frame: &mut Frame, area: Rect, editor: &Editor, spinner: char
         editor.cursor.col + 1
     );
 
+    let ra = if editor.lsp_busy {
+        format!("ra {spinner} ")
+    } else {
+        String::new()
+    };
     let watch = if editor.watching { "⟳ watch " } else { "" };
-    let used: usize = left.iter().map(Span::width).sum::<usize>() + watch.width() + right.width();
+    let used: usize =
+        left.iter().map(Span::width).sum::<usize>() + ra.width() + watch.width() + right.width();
     let pad = (area.width as usize).saturating_sub(used).max(1);
     let mut spans = left;
     spans.push(Span::styled(" ".repeat(pad), bar));
+    spans.push(Span::styled(ra, theme::status_bar()));
     spans.push(Span::styled(watch, theme::status_watch()));
     spans.push(Span::styled(right, bar));
     frame.render_widget(Paragraph::new(Line::from(spans)).style(bar), area);

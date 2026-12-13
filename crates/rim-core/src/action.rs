@@ -170,4 +170,7 @@ pub enum Action {
     SetCursor(crate::buffer::Position),
     /// Open the `:` line with some text already typed.
     CommandPrefill(String),
+    /// Apply edits to files (open or not): a rust-analyzer rename.
+    /// Files are changed in memory; save with `:wa`.
+    ApplyEdits(Vec<crate::textedit::FileEdit>),
 }

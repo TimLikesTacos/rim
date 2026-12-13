@@ -834,3 +834,38 @@ fn scroll_view_drags_cursor_along() {
     assert_eq!(e.scroll, 0);
     assert_eq!(e.cursor.line, 9);
 }
+
+#[test]
+fn rename_edits_open_and_unopened_files() {
+    use crate::textedit::{FileEdit, TextEdit};
+    let dir = temp_files(&[("a.rs", "let foo = 1;\n"), ("b.rs", "use foo;\n")]);
+    let mut e = Editor::new(Buffer::open(&dir.join("a.rs")).unwrap(), Config::default());
+    e.apply(Action::Move(Motion::WordForward));
+    assert_eq!(e.word_under_cursor().as_deref(), Some("foo"));
+    let edit = |line, col| {
+        vec![TextEdit {
+            start: Position::new(line, col),
+            end: Position::new(line, col + 3),
+            new_text: "bar".into(),
+        }]
+    };
+    e.apply(Action::ApplyEdits(vec![
+        FileEdit {
+            path: dir.join("a.rs"),
+            edits: edit(0, 4),
+        },
+        FileEdit {
+            path: dir.join("b.rs"),
+            edits: edit(0, 4),
+        },
+    ]));
+    assert_eq!(text(&e), "let bar = 1;");
+    assert!(e.message.as_ref().unwrap().text.contains("2 file(s)"));
+    e.apply(Action::OpenFile(dir.join("b.rs")));
+    assert_eq!(text(&e), "use bar;");
+    assert!(e.buffer.is_dirty());
+    e.apply(Action::AlternateFile);
+    e.apply(Action::Undo);
+    assert_eq!(text(&e), "let foo = 1;");
+    std::fs::remove_dir_all(dir).unwrap();
+}

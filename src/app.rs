@@ -11,6 +11,7 @@ use ratatui::crossterm::event::{
     self, Event, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
 };
 use rim_core::{Action, DiagnosticSource, Editor, Mode, Popup, PopupKind, Severity};
+use rim_rust::lsp::{self, LspEvent};
 use rim_rust::{CheckKind, CheckResult, Highlighter};
 use rim_term::Hit;
 
@@ -37,6 +38,10 @@ pub struct App {
     changed_at: Option<Instant>,
     /// Run the tests once the current `cargo check` comes back clean.
     test_after_check: bool,
+    /// rust-analyzer, if it could be started.
+    lsp: Option<lsp::Client>,
+    /// Why rust-analyzer isn't available (shown when a feature needs it).
+    lsp_error: Option<String>,
 }
 
 impl App {
@@ -53,10 +58,13 @@ impl App {
             watcher: None,
             changed_at: None,
             test_after_check: false,
+            lsp: None,
+            lsp_error: None,
         }
     }
 
     pub fn run(mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        self.start_lsp();
         let mut last_mode = None;
         loop {
             let size = terminal.size()?;
@@ -81,6 +89,7 @@ impl App {
                 self.on_check_result(result);
             }
             self.poll_watch();
+            self.poll_lsp();
 
             if event::poll(Duration::from_millis(50))? {
                 match event::read()? {
@@ -239,6 +248,14 @@ impl App {
             Command::Clippy => self.start_check(CheckKind::Clippy),
             Command::Test => self.start_check(CheckKind::Test),
             Command::Watch => self.toggle_watch(),
+            Command::Hover => self.hover(),
+            Command::Rename(None) => match self.editor.word_under_cursor() {
+                Some(w) => self
+                    .editor
+                    .apply(Action::CommandPrefill(format!("rename {w}"))),
+                None => self.editor.error("no symbol under the cursor"),
+            },
+            Command::Rename(Some(name)) => self.rename(&name),
             Command::Todo(None) => {
                 let n = crate::todo::open_count();
                 self.editor
@@ -248,6 +265,126 @@ impl App {
                 Ok(n) => self.editor.info(format!("todo queued ({n} open)")),
                 Err(e) => self.editor.error(format!("todo: {e}")),
             },
+        }
+    }
+
+    fn start_lsp(&mut self) {
+        let Some(root) = self.project_root.clone() else {
+            return;
+        };
+        match lsp::Client::start(&root) {
+            Ok(c) => {
+                self.lsp = Some(c);
+                self.editor.lsp_busy = true;
+            }
+            Err(e) => self.lsp_error = Some(format!("can't start rust-analyzer: {e}")),
+        }
+    }
+
+    /// Keep rust-analyzer's copy of visible Rust files current and handle
+    /// whatever it sent back.
+    fn poll_lsp(&mut self) {
+        let Some(client) = &mut self.lsp else { return };
+        let mut failed = None;
+        for view in self.editor.views() {
+            let buffer = view.buffer;
+            let Some(path) = buffer
+                .path()
+                .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+            else {
+                continue;
+            };
+            if let Err(e) = client.sync(path, buffer.version(), buffer.text()) {
+                failed = Some(e.to_string());
+            }
+        }
+        let events = client.poll();
+        if let Some(e) = failed {
+            self.lsp_died(format!("rust-analyzer: {e}"));
+            return;
+        }
+        for event in events {
+            match event {
+                LspEvent::Hover(Some(text)) => {
+                    self.editor.popup = Some(Popup {
+                        title: self
+                            .editor
+                            .word_under_cursor()
+                            .unwrap_or_else(|| "docs".into()),
+                        lines: text.lines().map(String::from).collect(),
+                        kind: PopupKind::Hover,
+                    });
+                }
+                LspEvent::Hover(None) => self.editor.info("no docs here"),
+                LspEvent::Rename(files) if files.is_empty() => {
+                    self.editor.error("nothing to rename here")
+                }
+                LspEvent::Rename(files) => self.editor.apply(Action::ApplyEdits(files)),
+                LspEvent::Error(e) => self.editor.error(e),
+                LspEvent::Busy(b) => self.editor.lsp_busy = b,
+                LspEvent::Exited => {
+                    self.lsp_died("rust-analyzer stopped".into());
+                    return;
+                }
+            }
+        }
+    }
+
+    fn lsp_died(&mut self, why: String) {
+        self.lsp = None;
+        self.editor.lsp_busy = false;
+        self.editor.error(why.clone());
+        self.lsp_error = Some(why);
+    }
+
+    /// The client, or an explanation (as an error message) of why there isn't one.
+    fn lsp_ready(&mut self) -> Option<&mut lsp::Client> {
+        match &self.lsp {
+            None => {
+                let why = self
+                    .lsp_error
+                    .clone()
+                    .unwrap_or_else(|| "not inside a cargo project".into());
+                self.editor.error(why);
+                None
+            }
+            Some(c) if !c.is_ready() => {
+                self.editor.info("rust-analyzer is still starting…");
+                None
+            }
+            Some(_) => self.lsp.as_mut(),
+        }
+    }
+
+    fn hover(&mut self) {
+        let (path, pos) = (
+            self.editor.buffer.path().map(PathBuf::from),
+            self.editor.cursor,
+        );
+        let Some(path) = path else {
+            return self.editor.error("hover needs a saved .rs file");
+        };
+        let Some(client) = self.lsp_ready() else {
+            return;
+        };
+        if let Err(e) = client.hover(&path, pos) {
+            self.lsp_died(format!("rust-analyzer: {e}"));
+        }
+    }
+
+    fn rename(&mut self, new_name: &str) {
+        let (path, pos) = (
+            self.editor.buffer.path().map(PathBuf::from),
+            self.editor.cursor,
+        );
+        let Some(path) = path else {
+            return self.editor.error("rename needs a saved .rs file");
+        };
+        let Some(client) = self.lsp_ready() else {
+            return;
+        };
+        if let Err(e) = client.rename(&path, pos, new_name) {
+            self.lsp_died(format!("rust-analyzer: {e}"));
         }
     }
 

@@ -15,6 +15,10 @@ pub enum Command {
     Test,
     /// Toggle watch mode: re-run check, clippy and tests on every change.
     Watch,
+    /// Show rust-analyzer's docs for the symbol under the cursor.
+    Hover,
+    /// Rename the symbol under the cursor (`None`: ask for the new name).
+    Rename(Option<String>),
     /// Queue a rim dev note in rim's TODO.md (`None`: show the count).
     Todo(Option<String>),
 }
@@ -58,6 +62,10 @@ pub fn parse(input: &str) -> Result<Vec<Command>, String> {
         "clippy" => vec![Command::Clippy],
         "test" => vec![Command::Test],
         "watch" => vec![Command::Watch],
+        "hover" => vec![Command::Hover],
+        "rename" => vec![Command::Rename(
+            arg.filter(|a| !a.is_empty()).map(String::from),
+        )],
         "problems" => vec![Edit(Action::ToggleProblems)],
         other => return Err(format!("unknown command: {other}")),
     })

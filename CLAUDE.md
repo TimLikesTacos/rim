@@ -17,7 +17,7 @@ has a sane default.
 |---|---|
 | `crates/rim-core` | Buffer (ropey), cursor/motions, `Editor` state, `Action`, undo, config, shared types (`Diagnostic`, `HighlightSpan`). No terminal, no subprocesses. |
 | `crates/rim-term` | Rendering with ratatui. Reads `&Editor`, never mutates it. |
-| `crates/rim-rust` | tree-sitter highlighting, `cargo check` / `cargo clippy` diagnostics, later rust-analyzer + rustfmt. |
+| `crates/rim-rust` | tree-sitter highlighting, `cargo check` / `clippy` / `test` results, rust-analyzer client (hover, rename). Later rustfmt. |
 | `src/` (bin `rim`) | Keymap (`keymap.rs`), `:` commands (`commands.rs`), event loop (`app.rs`). Glue only. |
 
 Data flow: key → `keymap` → `Action` → `Editor::apply`. Background checks send
