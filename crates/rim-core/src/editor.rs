@@ -16,14 +16,14 @@ pub use views::ViewInfo;
 const INDENT: &str = "    ";
 const INDENT_WIDTH: usize = INDENT.len();
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MessageKind {
     Info,
     Error,
 }
 
 /// One-line message shown in the bottom bar.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Message {
     pub text: String,
     pub kind: MessageKind,
@@ -63,17 +63,39 @@ enum Op {
     Yank,
 }
 
-/// A floating box over the text. Any key closes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A floating box over the text. Any key closes it, unless it is focused
+/// (`K` on open hover docs), in which case keys scroll it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Popup {
     pub title: String,
     pub lines: Vec<String>,
     pub kind: PopupKind,
+    /// First visible display row (after wrapping).
+    pub scroll: usize,
+    /// Keys go to the popup (scrolling) instead of closing it.
+    pub focused: bool,
+    /// Display rows of the whole content and rows visible at once, set by
+    /// the UI each frame; scrolling is clamped to them.
+    pub rows: usize,
+    pub height: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl Popup {
+    /// Largest useful `scroll`: the last row at the bottom of the box.
+    pub fn max_scroll(&self) -> usize {
+        self.rows.saturating_sub(self.height)
+    }
+
+    /// Scroll by `n` display rows (negative = up), within bounds.
+    pub fn scroll_by(&mut self, n: isize) {
+        self.scroll = self.scroll.saturating_add_signed(n).min(self.max_scroll());
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum PopupKind {
     /// Key hints (leader menu), bottom-right corner.
+    #[default]
     Menu,
     /// Docs for the symbol under the cursor, next to the cursor.
     Hover,
@@ -449,6 +471,33 @@ impl Editor {
                 self.problems.selected = i.min(self.diagnostics.len().saturating_sub(1));
             }
             Action::ApplyEdits(files) => self.apply_file_edits(files),
+            Action::PopupFocus => {
+                if let Some(p) = &mut self.popup {
+                    p.focused = true;
+                }
+            }
+            Action::PopupScroll(n) => {
+                if let Some(p) = &mut self.popup {
+                    p.scroll_by(n);
+                }
+            }
+            Action::PopupHalfPage(n) => {
+                if let Some(p) = &mut self.popup {
+                    let half = (p.height / 2).max(1) as isize;
+                    p.scroll_by(n * half);
+                }
+            }
+            Action::PopupTop => {
+                if let Some(p) = &mut self.popup {
+                    p.scroll = 0;
+                }
+            }
+            Action::PopupBottom => {
+                if let Some(p) = &mut self.popup {
+                    p.scroll = p.max_scroll();
+                }
+            }
+            Action::PopupClose => self.popup = None,
             Action::ShowLocations(list) => {
                 self.info(format!("{}: {} result(s)", list.title, list.items.len()));
                 self.locations = Some(list);
@@ -1456,7 +1505,13 @@ fn is_history(action: &Action) -> bool {
         | Action::PrevError
         | Action::ResizeStart
         | Action::Resize(_)
-        | Action::ShowLocations(_) => true,
+        | Action::ShowLocations(_)
+        | Action::PopupFocus
+        | Action::PopupScroll(_)
+        | Action::PopupHalfPage(_)
+        | Action::PopupTop
+        | Action::PopupBottom
+        | Action::PopupClose => true,
         Action::Repeat(_, inner) => is_history(inner),
         _ => false,
     }

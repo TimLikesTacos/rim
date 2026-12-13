@@ -186,4 +186,15 @@ pub enum Action {
     ApplyEdits(Vec<crate::textedit::FileEdit>),
     /// Make this the active location list (search results, references).
     ShowLocations(crate::location::LocationList),
+
+    // --- Popup (hover docs focused with a second `K`) ---
+    /// Send keys to the popup so they scroll it.
+    PopupFocus,
+    /// Scroll by display rows (negative = up).
+    PopupScroll(isize),
+    /// Scroll by half the popup's height (Ctrl-d = 1, Ctrl-u = -1).
+    PopupHalfPage(isize),
+    PopupTop,
+    PopupBottom,
+    PopupClose,
 }

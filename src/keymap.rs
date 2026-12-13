@@ -8,9 +8,12 @@
 //!
 //! File tree: Ctrl-b opens/focuses/closes it, Ctrl-l / Esc go back to the
 //! text (Ctrl-h is avoided: terminals send it as Backspace). In the tree: j/k move, l/Enter open, h collapse, r refresh, q close.
+//!
+//! Hover docs (`K`): `K` again focuses them; then j/k, Ctrl-d/u, g/G
+//! scroll and Esc/q/K close (see [`Keymap::popup_key`]).
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use rim_core::{Action, Direction, Mode, Motion, SplitDir};
+use rim_core::{Action, Direction, Mode, Motion, Popup, PopupKind, SplitDir};
 
 pub enum Outcome {
     /// Nothing to do (yet): unknown key, or a partial sequence like `d` or `g`.
@@ -55,6 +58,42 @@ impl Keymap {
     /// Waiting for the key after Space?
     pub fn leader_pending(&self) -> bool {
         self.leader
+    }
+
+    /// Keys for an open popup, looked at before everything else. `Some`
+    /// takes the key: `K` on hover docs focuses them, and a focused popup
+    /// scrolls (j/k, arrows, Ctrl-d/u, g/G), closes (Esc/q/K) and ignores
+    /// other keys. `None` lets the key through (it closes an unfocused popup).
+    pub fn popup_key(&self, popup: &Popup, mode: Mode, key: KeyEvent) -> Option<Vec<Action>> {
+        use Action::*;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if !popup.focused {
+            let idle = self.count.is_none()
+                && self.operator.is_none()
+                && self.prefix.is_none()
+                && !self.leader
+                && !self.resizing;
+            let focus = popup.kind == PopupKind::Hover
+                && mode == Mode::Normal
+                && idle
+                && !ctrl
+                && key.code == KeyCode::Char('K');
+            return focus.then(|| vec![PopupFocus]);
+        }
+        let action = match key.code {
+            KeyCode::Char('d') if ctrl => PopupHalfPage(1),
+            KeyCode::Char('u') if ctrl => PopupHalfPage(-1),
+            _ if ctrl => return Some(vec![]),
+            KeyCode::Char('j') | KeyCode::Down => PopupScroll(1),
+            KeyCode::Char('k') | KeyCode::Up => PopupScroll(-1),
+            KeyCode::PageDown | KeyCode::Char(' ') => PopupHalfPage(2),
+            KeyCode::PageUp => PopupHalfPage(-2),
+            KeyCode::Char('g') | KeyCode::Home => PopupTop,
+            KeyCode::Char('G') | KeyCode::End => PopupBottom,
+            KeyCode::Esc | KeyCode::Char('q' | 'K') => PopupClose,
+            _ => return Some(vec![]),
+        };
+        Some(vec![action])
     }
 
     pub fn handle(&mut self, mode: Mode, key: KeyEvent, command_line: &str) -> Outcome {
@@ -624,5 +663,48 @@ mod tests {
         );
         let Outcome::Actions(a) = out else { panic!() };
         assert_eq!(a, vec![SetMode(Mode::Normal), Search("foo".into())]);
+    }
+
+    #[test]
+    fn popup_keys() {
+        let km = Keymap::default();
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let mut hover = Popup {
+            kind: PopupKind::Hover,
+            ..Default::default()
+        };
+        let menu = Popup::default();
+        // Unfocused: only K (in normal mode, nothing pending) is taken.
+        assert_eq!(
+            km.popup_key(&hover, Mode::Normal, key('K')),
+            Some(vec![PopupFocus])
+        );
+        assert_eq!(km.popup_key(&hover, Mode::Normal, key('j')), None);
+        assert_eq!(km.popup_key(&hover, Mode::Insert, key('K')), None);
+        assert_eq!(km.popup_key(&menu, Mode::Normal, key('K')), None);
+        let mut pending = Keymap::default();
+        pending.handle(Mode::Normal, key('d'), "");
+        assert_eq!(pending.popup_key(&hover, Mode::Normal, key('K')), None);
+
+        hover.focused = true;
+        let k = |e| km.popup_key(&hover, Mode::Normal, e);
+        assert_eq!(k(key('j')), Some(vec![PopupScroll(1)]));
+        assert_eq!(
+            k(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            Some(vec![PopupScroll(-1)])
+        );
+        assert_eq!(k(ctrl('d')), Some(vec![PopupHalfPage(1)]));
+        assert_eq!(k(ctrl('u')), Some(vec![PopupHalfPage(-1)]));
+        assert_eq!(k(key('g')), Some(vec![PopupTop]));
+        assert_eq!(k(key('G')), Some(vec![PopupBottom]));
+        assert_eq!(k(key('K')), Some(vec![PopupClose]));
+        assert_eq!(k(key('q')), Some(vec![PopupClose]));
+        assert_eq!(
+            k(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            Some(vec![PopupClose])
+        );
+        // Anything else is swallowed, not passed to the text.
+        assert_eq!(k(key('x')), Some(vec![]));
     }
 }
