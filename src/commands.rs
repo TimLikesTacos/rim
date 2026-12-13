@@ -33,6 +33,21 @@ pub enum Command {
     Search(String),
     /// The cheat sheet of keys and commands, optionally filtered.
     Keys(Option<String>),
+    /// Spell checking (`:spell`, `:spell fix`, `:spell add [word]`).
+    Spell(SpellCommand),
+    /// Show / focus / hide the terminal panel with this session
+    /// (`:terminal`, `:claude`; Alt-h, Alt-c).
+    Terminal(rim_core::TerminalKind),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SpellCommand {
+    /// Turn spell checking on / off.
+    Toggle,
+    /// Suggestions for the misspelled word under the cursor (`z=`).
+    Suggest,
+    /// Accept a word (`None`: the one under the cursor) from now on (`zg`).
+    Add(Option<String>),
 }
 
 pub fn parse(input: &str) -> Result<Vec<Command>, String> {
@@ -98,6 +113,20 @@ pub fn parse(input: &str) -> Result<Vec<Command>, String> {
         "definition" | "def" => vec![Command::Definition],
         "references" | "refs" => vec![Command::References],
         "actions" => vec![Command::CodeActions],
+        "terminal" | "term" => vec![Command::Terminal(rim_core::TerminalKind::Shell)],
+        "claude" => vec![Command::Terminal(rim_core::TerminalKind::Claude)],
+        "spell" => {
+            let (sub, word) = match arg.and_then(|a| a.split_once(char::is_whitespace)) {
+                Some((s, w)) => (Some(s), Some(w.trim()).filter(|w| !w.is_empty())),
+                None => (arg.filter(|a| !a.is_empty()), None),
+            };
+            vec![Command::Spell(match (sub, word) {
+                (None, _) => SpellCommand::Toggle,
+                (Some("fix"), None) => SpellCommand::Suggest,
+                (Some("add"), w) => SpellCommand::Add(w.map(String::from)),
+                _ => return Err("usage: :spell, :spell fix, :spell add [word]".into()),
+            })]
+        }
         // `:42`: go to line 42.
         n if n.parse::<usize>().is_ok() && arg.is_none() => {
             let n: usize = n.parse().unwrap_or(1);
@@ -142,6 +171,19 @@ mod tests {
             [Command::Edit(Action::Substitute(_))]
         ));
         assert!(parse("s/a/b/z").is_err());
+        assert_eq!(
+            parse("spell").unwrap(),
+            vec![Command::Spell(SpellCommand::Toggle)]
+        );
+        assert_eq!(
+            parse("spell add  tokio ").unwrap(),
+            vec![Command::Spell(SpellCommand::Add(Some("tokio".into())))]
+        );
+        assert_eq!(
+            parse("spell add").unwrap(),
+            vec![Command::Spell(SpellCommand::Add(None))]
+        );
+        assert!(parse("spell nope").is_err());
         // Commands starting with `s` are still commands.
         assert_eq!(
             parse("sp").unwrap(),

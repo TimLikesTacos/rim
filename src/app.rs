@@ -11,14 +11,16 @@ use ratatui::crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
 };
+use rim_core::TerminalKind;
 use rim_core::{Action, DiagnosticSource, Editor, Mode, Popup, PopupKind, Severity};
 use rim_rust::highlight::Language;
 use rim_rust::lsp::{self, LspEvent, Server};
 use rim_rust::search::SearchResult;
+use rim_rust::terminal::Terminal;
 use rim_rust::{CheckKind, CheckResult, Highlighter};
 use rim_term::Hit;
 
-use crate::commands::{self, Command};
+use crate::commands::{self, Command, SpellCommand};
 use crate::keymap::{Keymap, Outcome};
 use crate::watch::Watcher;
 
@@ -26,6 +28,8 @@ use crate::watch::Watcher;
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
 /// How long to wait for input before polling background work again.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Shorter while the terminal panel shows, so its output appears promptly.
+const TERMINAL_POLL_INTERVAL: Duration = Duration::from_millis(8);
 /// Redraw this often while a spinner turns (it moves every 100ms).
 const SPINNER_TICK: Duration = Duration::from_millis(100);
 
@@ -60,6 +64,24 @@ pub struct App {
     search_id: u64,
     /// The code actions listed in the open code-action menu, and whose.
     code_action_menu: Option<(Server, Vec<lsp::CodeAction>)>,
+    /// The dictionary (loads in the background at startup).
+    speller: rim_rust::spell::Speller,
+    /// Buffer version each document was last spell checked at.
+    spelled: HashMap<usize, u64>,
+    /// The open spelling menu: the word's range and its suggestions.
+    spell_menu: Option<SpellMenu>,
+    /// Terminal panel sessions (shell, Claude), started on first use.
+    terminals: HashMap<TerminalKind, Terminal>,
+    /// Screen size at the last draw (for sizing new terminal sessions).
+    screen: ratatui::layout::Rect,
+}
+
+/// Suggestions for one misspelled word, picked by digit.
+struct SpellMenu {
+    start: rim_core::Position,
+    end: rim_core::Position,
+    version: u64,
+    suggestions: Vec<String>,
 }
 
 impl App {
@@ -84,6 +106,11 @@ impl App {
             search_rx,
             search_id: 0,
             code_action_menu: None,
+            speller: rim_rust::spell::Speller::load_in_background(),
+            spelled: HashMap::new(),
+            spell_menu: None,
+            terminals: HashMap::new(),
+            screen: ratatui::layout::Rect::new(0, 0, 80, 24),
         }
     }
 
@@ -112,10 +139,17 @@ impl App {
             dirty |= self.poll_watch();
             dirty |= self.changed(Self::poll_lsp);
             dirty |= self.refresh_branch();
+            dirty |= self.poll_speller();
+            dirty |= self.poll_terminals();
 
             // Short timeout so background results show promptly; drawing
             // (the expensive part) only happens when something changed.
-            if event::poll(POLL_INTERVAL)? {
+            let wait = if self.editor.terminal.visible {
+                TERMINAL_POLL_INTERVAL
+            } else {
+                POLL_INTERVAL
+            };
+            if event::poll(wait)? {
                 dirty |= self.on_event(event::read()?, terminal)?;
             }
         }
@@ -125,8 +159,10 @@ impl App {
     fn draw(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         let size = terminal.size()?;
         let screen = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+        self.screen = screen;
         let regions = rim_term::regions(screen, &self.editor);
         self.editor.set_text_area(rim_term::to_area(regions.text));
+        self.sync_terminal(regions.terminal);
         // While hidden, the tree would be as tall as the text area.
         self.editor.sidebar_height = regions.tree.unwrap_or(regions.text).height as usize;
         self.editor.problems.height = rim_term::problems_rows(size.height, &self.editor);
@@ -158,7 +194,7 @@ impl App {
     fn on_event(&mut self, ev: Event, terminal: &mut DefaultTerminal) -> Result<bool> {
         match ev {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
-                if self.code_action_key(key) {
+                if self.code_action_key(key) || self.spell_menu_key(key) {
                     return Ok(true);
                 }
                 let popup_keys = self
@@ -249,6 +285,7 @@ impl App {
                     }
                     Hit::ProblemsPanel => vec![SetMode(Mode::Problems)],
                     Hit::ViewHeader(v) => vec![FocusView(v)],
+                    Hit::Terminal => vec![SetMode(Mode::Terminal)],
                     Hit::Text { view, pos } => {
                         // A click ends a selection; dragging starts a new one.
                         let mut acts = vec![FocusView(view)];
@@ -256,6 +293,16 @@ impl App {
                             acts.push(SetMode(Mode::Normal));
                         }
                         acts.push(SetCursor(pos));
+                        // Past the end of a closed fold's header: on its
+                        // `⋯ n lines` marker, which opens it.
+                        let folded = self.editor.views().into_iter().any(|v| {
+                            v.id == view
+                                && v.buffer.folds().shown_fold(pos.line).is_some()
+                                && pos.col >= v.buffer.line_len(pos.line)
+                        });
+                        if folded {
+                            acts.push(FoldOpen);
+                        }
                         acts
                     }
                     _ => vec![],
@@ -284,6 +331,14 @@ impl App {
                     Hit::Text { view, .. } | Hit::ViewHeader(view) => {
                         vec![FocusView(view), ScrollView(n)]
                     }
+                    // Wheel up goes back through the session's history.
+                    Hit::Terminal => {
+                        let kind = self.editor.terminal.kind;
+                        if let Some(t) = self.terminals.get_mut(&kind) {
+                            t.scroll(-n);
+                        }
+                        vec![]
+                    }
                     Hit::Nothing => vec![],
                 }
             }
@@ -296,6 +351,7 @@ impl App {
 
     /// Re-highlight every document on screen whose text changed.
     fn refresh_highlights(&mut self) {
+        let mut misspelled = Vec::new();
         for view in self.editor.views() {
             let buffer = view.buffer;
             let v = buffer.version();
@@ -308,6 +364,8 @@ impl App {
                 // No grammar (or no longer one, after :saveas): plain.
                 self.highlighters.remove(&view.doc_id);
                 self.highlights.remove(&view.doc_id);
+                self.spelled.remove(&view.doc_id);
+                misspelled.push((view.doc_id, Vec::new()));
                 continue;
             };
             let entry = self
@@ -317,18 +375,45 @@ impl App {
             if entry.1 != lang {
                 *entry = (Highlighter::for_language(lang), lang, u64::MAX);
             }
-            if entry.2 == v {
-                continue;
+            if entry.2 != v {
+                entry.2 = v;
+                self.highlights
+                    .insert(view.doc_id, entry.0.highlight(buffer.text()));
             }
-            entry.2 = v;
-            self.highlights
-                .insert(view.doc_id, entry.0.highlight(buffer.text()));
+            if self.editor.spell_check
+                && self.speller.is_ready()
+                && self.spelled.get(&view.doc_id) != Some(&v)
+            {
+                self.spelled.insert(view.doc_id, v);
+                let hl = self
+                    .highlights
+                    .get(&view.doc_id)
+                    .map_or(&[][..], Vec::as_slice);
+                let words = self.speller.check(lang, buffer.text(), hl);
+                misspelled.push((view.doc_id, words));
+            }
+        }
+        for (doc, words) in misspelled {
+            self.editor.misspellings.insert(doc, words);
+        }
+    }
+
+    /// Take the dictionary once it has loaded; whether that changed the screen.
+    fn poll_speller(&mut self) -> bool {
+        match self.speller.poll() {
+            Some(Ok(())) => true,
+            Some(Err(e)) => {
+                self.editor.error(format!("spell checking off: {e}"));
+                true
+            }
+            None => false,
         }
     }
 
     fn on_outcome(&mut self, outcome: Outcome) {
         match outcome {
             Outcome::None => {}
+            Outcome::TerminalKey(key) => self.terminal_key(key),
             Outcome::Actions(actions) => {
                 if matches!(self.editor.mode, Mode::Normal | Mode::Tree | Mode::Problems) {
                     self.editor.message = None;
@@ -396,6 +481,19 @@ impl App {
             Command::Definition => self.definition(),
             Command::References => self.references(),
             Command::CodeActions => self.code_actions(),
+            Command::Spell(SpellCommand::Toggle) => {
+                self.editor.spell_check = !self.editor.spell_check;
+                self.spelled.clear();
+                if self.editor.spell_check {
+                    self.editor.info("spell checking on");
+                } else {
+                    self.editor.misspellings.clear();
+                    self.editor.info("spell checking off");
+                }
+            }
+            Command::Spell(SpellCommand::Suggest) => self.spell_suggest(),
+            Command::Terminal(kind) => self.toggle_terminal(kind),
+            Command::Spell(SpellCommand::Add(word)) => self.spell_add(word),
             Command::Todo(None) => {
                 let n = crate::todo::open_count();
                 self.editor
@@ -868,6 +966,192 @@ impl App {
         true
     }
 
+    /// `z=`: suggestions for the misspelled word under the cursor.
+    fn spell_suggest(&mut self) {
+        if !self.speller.is_ready() {
+            return self.editor.info("the dictionary is still loading…");
+        }
+        let Some((start, end, word)) = self.editor.misspelling_at_cursor() else {
+            return self
+                .editor
+                .info("no misspelled word under the cursor (]s finds one)");
+        };
+        let suggestions = self.speller.suggest(&word);
+        if suggestions.is_empty() {
+            return self
+                .editor
+                .info(format!("no suggestions for '{word}' (zg adds it)"));
+        }
+        let mut lines: Vec<String> = suggestions
+            .iter()
+            .enumerate()
+            .map(|(i, w)| format!("{}  {w}", i + 1))
+            .collect();
+        lines.push("zg  add to your words".into());
+        self.editor.popup = Some(Popup {
+            title: format!("{SPELL_TITLE} '{word}'"),
+            lines,
+            kind: PopupKind::Menu,
+            ..Default::default()
+        });
+        self.spell_menu = Some(SpellMenu {
+            start,
+            end,
+            version: self.editor.buffer.version(),
+            suggestions,
+        });
+    }
+
+    /// While the spelling menu is open, a digit replaces the word (and is
+    /// used up). Any other key closes it and does its usual job.
+    fn spell_menu_key(&mut self, key: KeyEvent) -> bool {
+        let Some(menu) = self.spell_menu.take() else {
+            return false;
+        };
+        let menu_open = self
+            .editor
+            .popup
+            .as_ref()
+            .is_some_and(|p| p.title.starts_with(SPELL_TITLE));
+        let digit = match key.code {
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => c.to_digit(10),
+            _ => None,
+        };
+        let (true, Some(digit)) = (menu_open, digit) else {
+            return false;
+        };
+        self.editor.popup = None;
+        let pick = (digit as usize)
+            .checked_sub(1)
+            .and_then(|i| menu.suggestions.get(i));
+        if let Some(text) = pick {
+            if self.editor.buffer.version() != menu.version {
+                self.editor.error("the text changed; try z= again");
+            } else {
+                self.editor.apply(Action::ReplaceText {
+                    start: menu.start,
+                    end: menu.end,
+                    text: text.clone(),
+                });
+            }
+        }
+        true
+    }
+
+    /// `zg` / `:spell add [word]`: accept a word from now on.
+    fn spell_add(&mut self, word: Option<String>) {
+        let word = word.or_else(|| {
+            self.editor
+                .misspelling_at_cursor()
+                .map(|(_, _, w)| w)
+                .or_else(|| self.editor.word_under_cursor())
+        });
+        let Some(word) = word else {
+            return self.editor.error("no word under the cursor");
+        };
+        match self.speller.add(&word) {
+            Ok(path) => {
+                // Re-check everything with the new word.
+                self.spelled.clear();
+                self.editor
+                    .info(format!("added '{word}' to {}", path.display()));
+            }
+            Err(e) => self.editor.error(format!("spell: {e}")),
+        }
+    }
+
+    /// Alt-h / Alt-c (`:terminal`, `:claude`): hidden -> show and focus
+    /// that session (starting it if needed); shown but unfocused -> focus;
+    /// focused -> hide. The session keeps running while hidden.
+    fn toggle_terminal(&mut self, kind: TerminalKind) {
+        let panel = &self.editor.terminal;
+        let showing = panel.visible && panel.kind == kind;
+        if showing && self.editor.mode == Mode::Terminal {
+            self.editor.terminal.visible = false;
+            self.editor.apply(Action::SetMode(Mode::Normal));
+            return;
+        }
+        if !self.terminals.contains_key(&kind) {
+            let dir = self
+                .project_root
+                .clone()
+                .unwrap_or_else(|| self.editor.tree.root.clone());
+            // A first guess at the size; the next draw fits it to the panel.
+            let rows = (self.screen.height * 2 / 5).clamp(8, 30).saturating_sub(1);
+            match Terminal::spawn(kind, &dir, rows, self.screen.width) {
+                Ok(t) => {
+                    self.terminals.insert(kind, t);
+                }
+                Err(e) => return self.editor.error(e),
+            }
+        }
+        self.editor.terminal.visible = true;
+        self.editor.terminal.kind = kind;
+        self.refresh_running();
+        self.editor.apply(Action::SetMode(Mode::Terminal));
+    }
+
+    fn refresh_running(&mut self) {
+        self.editor.terminal.running = TerminalKind::ALL
+            .into_iter()
+            .filter(|k| self.terminals.contains_key(k))
+            .collect();
+    }
+
+    /// Fit the shown session to its panel and copy its screen for drawing.
+    fn sync_terminal(&mut self, area: Option<ratatui::layout::Rect>) {
+        let Some(area) = area else {
+            return;
+        };
+        let rows = area.height.saturating_sub(1);
+        self.editor.terminal.rows = rows as usize;
+        if let Some(t) = self.terminals.get_mut(&self.editor.terminal.kind) {
+            t.resize(rows, area.width);
+            self.editor.terminal.screen = t.screen();
+        }
+    }
+
+    /// Output from the sessions; sessions that ended are dropped. Whether
+    /// the screen changed.
+    fn poll_terminals(&mut self) -> bool {
+        let mut changed = false;
+        let mut ended = Vec::new();
+        for (kind, t) in &mut self.terminals {
+            let shown = self.editor.terminal.visible && self.editor.terminal.kind == *kind;
+            changed |= t.poll() && shown;
+            if t.exited() {
+                ended.push(*kind);
+            }
+        }
+        for kind in ended {
+            self.terminals.remove(&kind);
+            self.refresh_running();
+            if self.editor.terminal.kind == kind && self.editor.terminal.visible {
+                self.editor.terminal.visible = false;
+                self.editor.terminal.screen = Default::default();
+                if self.editor.mode == Mode::Terminal {
+                    self.editor.apply(Action::SetMode(Mode::Normal));
+                }
+            }
+            self.editor.info(format!("{} exited", kind.label()));
+            changed = true;
+        }
+        changed
+    }
+
+    fn terminal_key(&mut self, key: KeyEvent) {
+        let kind = self.editor.terminal.kind;
+        let Some(t) = self.terminals.get_mut(&kind) else {
+            return self.editor.apply(Action::SetMode(Mode::Normal));
+        };
+        let Some(bytes) = crate::terminal_keys::encode(key, t.application_cursor()) else {
+            return;
+        };
+        if let Err(e) = t.write(&bytes) {
+            self.editor.error(format!("{}: {e}", kind.label()));
+        }
+    }
+
     fn toggle_watch(&mut self) {
         if self.watcher.take().is_some() {
             self.editor.watching = false;
@@ -1008,6 +1292,8 @@ impl App {
 
 /// Title of the code-action menu popup (how its key handling recognises it).
 const CODE_ACTIONS_TITLE: &str = "code actions";
+/// Start of the spelling menu's title (followed by the word).
+const SPELL_TITLE: &str = "spelling:";
 
 /// The which-key style list shown after Space.
 fn leader_popup() -> Popup {
@@ -1118,6 +1404,41 @@ mod tests {
             std::fs::read_to_string(dir.join("d.txt")).unwrap(),
             "fn d(){}\n"
         );
+    }
+
+    #[test]
+    fn spelling_suggestions_replace_the_word() {
+        let (mut app, _dir) = app_with(&[("spell.rs", "// a coment here\nfn main() {}\n")]);
+        app.speller = rim_rust::spell::Speller::load_now();
+        app.refresh_highlights();
+        let words = &app.editor.misspellings[&app.editor.doc_id];
+        assert_eq!(words.len(), 1);
+        assert_eq!((words[0].line, words[0].start_col), (0, 5));
+
+        app.editor.apply(Action::NextMisspelling);
+        app.run_command(Command::Spell(SpellCommand::Suggest));
+        let popup = app.editor.popup.clone().expect("suggestions shown");
+        assert_eq!(popup.title, "spelling: 'coment'");
+        let n = popup
+            .lines
+            .iter()
+            .position(|l| l.ends_with(" comment"))
+            .expect("'comment' offered");
+        let key = KeyEvent::new(
+            KeyCode::Char(char::from_digit(n as u32 + 1, 10).unwrap()),
+            KeyModifiers::NONE,
+        );
+        assert!(app.spell_menu_key(key));
+        assert!(app.editor.popup.is_none());
+        assert_eq!(app.editor.buffer.line_string(0), "// a comment here");
+        app.refresh_highlights();
+        assert!(app.editor.misspellings[&app.editor.doc_id].is_empty());
+
+        // Turned off: nothing is flagged.
+        app.editor.apply(Action::Undo);
+        app.run_command(Command::Spell(SpellCommand::Toggle));
+        app.refresh_highlights();
+        assert!(app.editor.misspellings.is_empty());
     }
 
     #[test]

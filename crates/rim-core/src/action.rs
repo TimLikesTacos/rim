@@ -230,4 +230,28 @@ pub enum Action {
     JumpBack,
     /// Tab / Ctrl-i: forward again after `JumpBack`.
     JumpForward,
+
+    // --- folding brace blocks (see `crate::fold`) ---
+    /// `za`: open the fold on the cursor line, or close the block around it.
+    FoldToggle,
+    /// `zc`: close the block the cursor is in (or opens on its line).
+    FoldClose,
+    /// `zo`: open the fold on the cursor line.
+    FoldOpen,
+    /// `zM`: close every block.
+    FoldCloseAll,
+    /// `zR`: open every fold.
+    FoldOpenAll,
+
+    // --- spelling (misspellings are found by the app) ---
+    /// `]s` / `[s`: the next / previous misspelled word in this file.
+    NextMisspelling,
+    PrevMisspelling,
+    /// Replace `start..end` of the active file with `text` (picking a
+    /// spelling suggestion). One undo step.
+    ReplaceText {
+        start: crate::buffer::Position,
+        end: crate::buffer::Position,
+        text: String,
+    },
 }

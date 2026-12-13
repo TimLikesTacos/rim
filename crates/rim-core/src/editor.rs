@@ -8,6 +8,7 @@ use crate::layout::{Area, Layout};
 use crate::mode::Mode;
 use crate::tree::FileTree;
 
+mod folds;
 mod format;
 mod jumps;
 mod locations;
@@ -232,6 +233,13 @@ pub struct Editor {
     pub locations_scroll: usize,
     /// Where jumps started, for Ctrl-o / Tab.
     jumps: jumps::JumpList,
+    /// Misspelled words per document id, found by the app (spell checking
+    /// needs a dictionary, which lives outside the core).
+    pub misspellings: std::collections::HashMap<usize, Vec<crate::highlight::Misspelling>>,
+    /// Spell checking on (`:spell` toggles it).
+    pub spell_check: bool,
+    /// The terminal panel (shell / Claude) at the bottom.
+    pub terminal: crate::terminal::TerminalPanel,
 }
 
 impl Editor {
@@ -281,6 +289,9 @@ impl Editor {
             locations: None,
             locations_scroll: 0,
             jumps: jumps::JumpList::default(),
+            misspellings: std::collections::HashMap::new(),
+            spell_check: true,
+            terminal: crate::terminal::TerminalPanel::default(),
         }
     }
 
@@ -344,6 +355,7 @@ impl Editor {
         if let Some(from) = jump_from {
             self.record_jump(from);
         }
+        self.reveal_cursor();
         self.scroll_to_cursor();
     }
 
@@ -533,6 +545,14 @@ impl Editor {
             Action::GotoLocation(path, pos) => self.goto_location(&path, pos),
             Action::JumpBack => self.jump_back(),
             Action::JumpForward => self.jump_forward(),
+            Action::FoldToggle => self.fold_toggle(),
+            Action::FoldClose => self.fold_close(),
+            Action::FoldOpen => self.fold_open(),
+            Action::FoldCloseAll => self.fold_close_all(),
+            Action::FoldOpenAll => self.fold_open_all(),
+            Action::NextMisspelling => self.goto_misspelling(true),
+            Action::PrevMisspelling => self.goto_misspelling(false),
+            Action::ReplaceText { start, end, text } => self.replace_text(start, end, &text),
             Action::CommandPrefill(text) => {
                 self.set_mode(Mode::Command);
                 self.command_line = text;
@@ -1048,7 +1068,15 @@ impl Editor {
 
     fn line_op(&mut self, op: Op, count: usize) {
         let first = self.cursor.line;
-        let last = (first + count - 1).min(self.buffer.line_count() - 1);
+        // A closed fold counts as one line (taking its hidden lines along).
+        let mut last = self.fold_extent(first);
+        for _ in 1..count {
+            let next = self.buffer.folds().next_visible(last);
+            if next >= self.buffer.line_count() {
+                break;
+            }
+            last = self.fold_extent(next);
+        }
         self.run_op(op, Range::Lines(first, last));
     }
 
@@ -1401,12 +1429,17 @@ impl Editor {
         match m {
             Motion::Left => self.cursor.col = c.col.saturating_sub(1),
             Motion::Right => self.cursor.col = (c.col + 1).min(self.max_col(c.line)),
-            Motion::Up => return vertical(self, c.line.saturating_sub(1)),
-            Motion::Down => return vertical(self, c.line + 1),
+            // Closed folds are stepped over as one line.
+            Motion::Up => return vertical(self, self.visible_step(c.line, -1)),
+            Motion::Down => return vertical(self, self.visible_step(c.line, 1)),
             Motion::PageUp => {
-                return vertical(self, c.line.saturating_sub(self.view_height.max(1)));
+                let page = self.view_height.max(1) as isize;
+                return vertical(self, self.visible_step(c.line, -page));
             }
-            Motion::PageDown => return vertical(self, c.line + self.view_height.max(1)),
+            Motion::PageDown => {
+                let page = self.view_height.max(1) as isize;
+                return vertical(self, self.visible_step(c.line, page));
+            }
             Motion::LineStart => self.cursor.col = 0,
             Motion::LineFirstNonBlank => self.cursor.col = self.first_non_blank(c.line),
             Motion::LineEnd => {
@@ -1493,10 +1526,14 @@ impl Editor {
             f.scroll_to_selected(self.sidebar_height.saturating_sub(1));
         }
         let h = self.view_height.max(1);
-        if self.cursor.line < self.scroll {
-            self.scroll = self.cursor.line;
-        } else if self.cursor.line >= self.scroll + h {
-            self.scroll = self.cursor.line + 1 - h;
+        let folds = self.buffer.folds();
+        // Rows count visible lines: a closed fold is one row.
+        self.scroll = folds.skip_up(self.scroll);
+        let line = folds.skip_up(self.cursor.line);
+        if line < self.scroll {
+            self.scroll = line;
+        } else if folds.visible_count(self.scroll, line) > h {
+            self.scroll = self.visible_step(line, 1 - h as isize);
         }
     }
 }
@@ -1556,7 +1593,9 @@ fn is_history(action: &Action) -> bool {
         | Action::PopupClose
         | Action::GotoLocation(..)
         | Action::JumpBack
-        | Action::JumpForward => true,
+        | Action::JumpForward
+        | Action::NextMisspelling
+        | Action::PrevMisspelling => true,
         Action::Repeat(_, inner) => is_history(inner),
         _ => false,
     }

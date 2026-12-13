@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use ropey::Rope;
 
+use crate::fold::Folds;
+
 /// Zero-based line and *char* column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Hash)]
 pub struct Position {
@@ -34,6 +36,8 @@ pub struct Buffer {
     /// Changes on every edit, and is unique across all buffers, so consumers
     /// (highlighter, undo) can cache on it even when switching files.
     version: u64,
+    /// Closed folds; they follow edits (see [`Folds`]).
+    folds: Folds,
 }
 
 impl Buffer {
@@ -50,6 +54,7 @@ impl Buffer {
             path,
             dirty: false,
             version: next_version(),
+            folds: Folds::default(),
         }
     }
 
@@ -191,8 +196,26 @@ impl Buffer {
     }
 
     pub fn insert(&mut self, pos: Position, s: &str) {
+        let pos = self.clamp(pos);
         let idx = self.pos_to_char(pos);
+        let before = self.line_count();
+        let at_line_end = pos.col == self.line_len(pos.line);
         self.text.insert(idx, s);
+        let added = self.line_count() - before;
+        if !self.folds.is_empty() {
+            let breaks = |c: Option<char>| matches!(c, Some('\n' | '\r'));
+            if added == 0 {
+                self.folds.edit_line(pos.line);
+            } else if pos.col == 0 && breaks(s.chars().last()) {
+                // Whole lines in front of this one.
+                self.folds.insert_lines(pos.line, added);
+            } else if at_line_end && breaks(s.chars().next()) {
+                // Whole lines after this one.
+                self.folds.insert_lines(pos.line + 1, added);
+            } else {
+                self.folds.replace_lines(pos.line, pos.line, added as isize);
+            }
+        }
         self.touch();
     }
 
@@ -202,7 +225,16 @@ impl Buffer {
         let b = self.pos_to_char(end);
         let (a, b) = if a <= b { (a, b) } else { (b, a) };
         if a < b {
+            let (start, end) = (self.char_to_pos(a), self.char_to_pos(b));
             self.text.remove(a..b);
+            if start.line == end.line {
+                self.folds.edit_line(start.line);
+            } else if start.col == 0 && end.col == 0 {
+                self.folds.remove_lines(start.line, end.line - 1);
+            } else {
+                let delta = start.line as isize - end.line as isize;
+                self.folds.replace_lines(start.line, end.line, delta);
+            }
             self.touch();
         }
     }
@@ -231,6 +263,7 @@ impl Buffer {
         };
         if start < end {
             self.text.remove(start..end);
+            self.folds.remove_lines(first, last);
             self.touch();
         }
     }
@@ -244,6 +277,16 @@ impl Buffer {
     fn touch(&mut self) {
         self.dirty = true;
         self.version = next_version();
+        self.folds.validate(&self.text);
+    }
+
+    /// Closed folds.
+    pub fn folds(&self) -> &Folds {
+        &self.folds
+    }
+
+    pub fn folds_mut(&mut self) -> &mut Folds {
+        &mut self.folds
     }
 }
 

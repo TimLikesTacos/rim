@@ -3,6 +3,7 @@ mod commands;
 mod git;
 mod help;
 mod keymap;
+mod terminal_keys;
 mod todo;
 mod watch;
 

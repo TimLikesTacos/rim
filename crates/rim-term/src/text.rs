@@ -96,6 +96,8 @@ pub struct Decorations<'a> {
     /// Diagnostic underlines, applied in order (later wins).
     pub underlines: Vec<(usize, usize, Color)>,
     pub selection: Option<(usize, usize)>,
+    /// Marker drawn right after the text (a closed fold: `⋯ 12 lines`).
+    pub marker: Option<(String, Style)>,
     /// Dimmed message shown after the end of the line, if it fits.
     pub eol: Option<(String, Style)>,
 }
@@ -201,6 +203,16 @@ pub fn render_line(
     if deco.selection.is_some_and(|(_, e)| e > n) && (hscroll..right).contains(&vcol) {
         out.pad_to(vcol - hscroll);
         out.push(" ", 1, theme::selection());
+    }
+
+    if let Some((marker, style)) = &deco.marker {
+        let start = vcol.saturating_sub(hscroll) + 1;
+        if start < width {
+            out.pad_to(start);
+            let marker = truncate(marker, width - start);
+            out.push(&marker, marker.width(), *style);
+            vcol = hscroll + out.cells;
+        }
     }
 
     if let Some((msg, style)) = &deco.eol {
