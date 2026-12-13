@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ratatui::DefaultTerminal;
@@ -12,6 +12,10 @@ use rim_rust::{CheckKind, CheckResult, Highlighter};
 
 use crate::commands::{self, Command};
 use crate::keymap::{Keymap, Outcome};
+use crate::watch::Watcher;
+
+/// Quiet time after the last file change before watch mode re-runs.
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
 
 pub struct App {
     editor: Editor,
@@ -25,6 +29,12 @@ pub struct App {
     project_root: Option<PathBuf>,
     check_tx: Sender<CheckResult>,
     check_rx: Receiver<CheckResult>,
+    /// Watch mode's file watcher (`:watch`).
+    watcher: Option<Watcher>,
+    /// When a watched file last changed, if a re-run is still pending.
+    changed_at: Option<Instant>,
+    /// Run the tests once the current `cargo check` comes back clean.
+    test_after_check: bool,
 }
 
 impl App {
@@ -40,13 +50,18 @@ impl App {
             project_root,
             check_tx,
             check_rx,
+            watcher: None,
+            changed_at: None,
+            test_after_check: false,
         }
     }
 
     pub fn run(mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         let mut last_mode = None;
         loop {
-            self.editor.view_height = rim_term::text_height(terminal.size()?.height);
+            let height = terminal.size()?.height;
+            self.editor.view_height = rim_term::text_height(height, &self.editor);
+            self.editor.problems.height = rim_term::problems_rows(height, &self.editor);
             self.editor.scroll_to_cursor();
             self.refresh_highlights();
             terminal.draw(|f| rim_term::draw(f, &self.editor, &self.highlights))?;
@@ -61,6 +76,7 @@ impl App {
             while let Ok(result) = self.check_rx.try_recv() {
                 self.on_check_result(result);
             }
+            self.poll_watch();
 
             if event::poll(Duration::from_millis(50))? {
                 match event::read()? {
@@ -129,7 +145,12 @@ impl App {
             Command::Edit(action) => {
                 let is_save = matches!(action, Action::Save | Action::SaveAs(_) | Action::SaveAll);
                 self.editor.apply(action);
-                if is_save && !self.editor.any_dirty() && self.editor.config.rust.check_on_save {
+                // In watch mode the watcher sees the save and runs everything.
+                if is_save
+                    && !self.editor.watching
+                    && !self.editor.any_dirty()
+                    && self.editor.config.rust.check_on_save
+                {
                     self.start_check(CheckKind::Check);
                     if self.editor.config.rust.clippy.enabled {
                         self.start_check(CheckKind::Clippy);
@@ -138,6 +159,8 @@ impl App {
             }
             Command::Check => self.start_check(CheckKind::Check),
             Command::Clippy => self.start_check(CheckKind::Clippy),
+            Command::Test => self.start_check(CheckKind::Test),
+            Command::Watch => self.toggle_watch(),
             Command::Todo(None) => {
                 let n = crate::todo::open_count();
                 self.editor
@@ -148,6 +171,55 @@ impl App {
                 Err(e) => self.editor.error(format!("todo: {e}")),
             },
         }
+    }
+
+    fn toggle_watch(&mut self) {
+        if self.watcher.take().is_some() {
+            self.editor.watching = false;
+            self.changed_at = None;
+            self.editor.info("watch off");
+            return;
+        }
+        let Some(root) = self.project_root.clone() else {
+            self.editor.error("not inside a cargo project");
+            return;
+        };
+        match Watcher::new(&root) {
+            Ok(w) => {
+                self.watcher = Some(w);
+                self.editor.watching = true;
+                self.editor.info(
+                    "watching: check, clippy and tests re-run on every change (:watch to stop)",
+                );
+                self.run_all();
+            }
+            Err(e) => self.editor.error(format!("watch: {e}")),
+        }
+    }
+
+    /// Watch mode: once files have been quiet for a moment and nothing is
+    /// running, re-run everything. Changes during a run queue another one.
+    fn poll_watch(&mut self) {
+        let Some(w) = &self.watcher else { return };
+        if w.changed() {
+            self.changed_at = Some(Instant::now());
+        }
+        let quiet = self
+            .changed_at
+            .is_some_and(|t| t.elapsed() >= WATCH_DEBOUNCE);
+        if quiet && self.editor.checks_running.is_empty() {
+            self.changed_at = None;
+            self.run_all();
+        }
+    }
+
+    /// check + clippy now; tests once check is clean.
+    fn run_all(&mut self) {
+        self.start_check(CheckKind::Check);
+        if self.editor.config.rust.clippy.enabled {
+            self.start_check(CheckKind::Clippy);
+        }
+        self.test_after_check = true;
     }
 
     fn start_check(&mut self, kind: CheckKind) {
@@ -173,8 +245,10 @@ impl App {
         let name = match source {
             DiagnosticSource::Compiler => "check",
             DiagnosticSource::Clippy => "clippy",
+            DiagnosticSource::Test => "test",
         };
         if let Some(e) = r.error {
+            self.test_after_check &= source != DiagnosticSource::Compiler;
             self.editor.error(format!("{name}: {e}"));
             return;
         }
@@ -190,6 +264,32 @@ impl App {
             .count();
         self.editor.diagnostics.retain(|d| d.source != source);
         self.editor.diagnostics.extend(r.diagnostics);
+
+        if source == DiagnosticSource::Compiler
+            && std::mem::take(&mut self.test_after_check)
+            && errors == 0
+        {
+            self.start_check(CheckKind::Test);
+        }
+        if let Some(summary) = r.test_summary {
+            self.editor.test_summary = Some(summary);
+            let text = if summary.failed > 0 {
+                format!("test: {} failed, {} passed", summary.failed, summary.passed)
+            } else {
+                format!("test: {} passed", summary.passed)
+            };
+            // Watch mode stays quiet unless something broke; the status
+            // line and problems panel carry the details.
+            if summary.failed > 0 {
+                self.editor.error(text);
+            } else if !self.editor.watching {
+                self.editor.info(text);
+            }
+            return;
+        }
+        if self.editor.watching && errors == 0 {
+            return;
+        }
         let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
         let summary = match (errors, warnings) {
             (0, 0) => format!("{name}: clean"),

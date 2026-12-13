@@ -29,4 +29,5 @@ rim-core.workspace = true
 rim-term.workspace = true
 rim-rust.workspace = true
 anyhow.workspace = true
+notify = "8"
 ratatui.workspace = true

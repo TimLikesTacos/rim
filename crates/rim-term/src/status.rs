@@ -37,11 +37,7 @@ fn source_section(editor: &Editor, source: DiagnosticSource, spinner: char) -> V
     if errors == 0 && warnings == 0 && !running {
         return Vec::new();
     }
-    let label = match source {
-        DiagnosticSource::Compiler => "rustc",
-        DiagnosticSource::Clippy => "clippy",
-    };
-    let mut spans = vec![Span::styled(label, theme::status_source(source))];
+    let mut spans = vec![Span::styled(source.label(), theme::status_source(source))];
     if errors > 0 {
         spans.push(Span::styled(
             format!(" ✖{errors}"),
@@ -60,7 +56,33 @@ fn source_section(editor: &Editor, source: DiagnosticSource, spinner: char) -> V
     spans
 }
 
-/// ` MODE  name [+]   rustc ✖2 ⚠3 │ clippy ⚠4        12:5  34% `
+/// `test ✓40 ✖1` from the last test run, plus a spinner while running.
+fn test_section(editor: &Editor, spinner: char) -> Vec<Span<'static>> {
+    let running = editor.checks_running.contains(&DiagnosticSource::Test);
+    let Some(summary) = editor.test_summary.or(running.then(Default::default)) else {
+        return Vec::new();
+    };
+    let source = DiagnosticSource::Test;
+    let mut spans = vec![Span::styled(source.label(), theme::status_source(source))];
+    if editor.test_summary.is_some() {
+        spans.push(Span::styled(
+            format!(" ✓{}", summary.passed),
+            theme::status_pass(),
+        ));
+        if summary.failed > 0 {
+            spans.push(Span::styled(
+                format!(" ✖{}", summary.failed),
+                theme::status_count(Severity::Error),
+            ));
+        }
+    }
+    if running {
+        spans.push(Span::styled(format!(" {spinner}"), theme::status_bar()));
+    }
+    spans
+}
+
+/// ` MODE  name [+]   rustc ✖2 ⚠3 │ clippy ⚠4 │ test ✓40 ✖1    ⟳ watch  12:5  34% `
 ///
 /// Counts cover all diagnostics in the workspace, not only the open file.
 pub fn draw_status(frame: &mut Frame, area: Rect, editor: &Editor, spinner: char) {
@@ -82,6 +104,7 @@ pub fn draw_status(frame: &mut Frame, area: Rect, editor: &Editor, spinner: char
     let sections: Vec<_> = [DiagnosticSource::Compiler, DiagnosticSource::Clippy]
         .into_iter()
         .map(|s| source_section(editor, s, spinner))
+        .chain(std::iter::once(test_section(editor, spinner)))
         .filter(|s| !s.is_empty())
         .collect();
     for (i, section) in sections.into_iter().enumerate() {
@@ -98,10 +121,12 @@ pub fn draw_status(frame: &mut Frame, area: Rect, editor: &Editor, spinner: char
         editor.cursor.col + 1
     );
 
-    let used: usize = left.iter().map(Span::width).sum::<usize>() + right.width();
+    let watch = if editor.watching { "⟳ watch " } else { "" };
+    let used: usize = left.iter().map(Span::width).sum::<usize>() + watch.width() + right.width();
     let pad = (area.width as usize).saturating_sub(used).max(1);
     let mut spans = left;
     spans.push(Span::styled(" ".repeat(pad), bar));
+    spans.push(Span::styled(watch, theme::status_watch()));
     spans.push(Span::styled(right, bar));
     frame.render_widget(Paragraph::new(Line::from(spans)).style(bar), area);
 }

@@ -11,6 +11,10 @@ pub enum Command {
     Check,
     /// Run `cargo clippy` now.
     Clippy,
+    /// Run `cargo test` now.
+    Test,
+    /// Toggle watch mode: re-run check, clippy and tests on every change.
+    Watch,
     /// Queue a rim dev note in rim's TODO.md (`None`: show the count).
     Todo(Option<String>),
 }
@@ -46,6 +50,9 @@ pub fn parse(input: &str) -> Result<Vec<Command>, String> {
         )],
         "check" => vec![Command::Check],
         "clippy" => vec![Command::Clippy],
+        "test" => vec![Command::Test],
+        "watch" => vec![Command::Watch],
+        "problems" => vec![Edit(Action::ToggleProblems)],
         other => return Err(format!("unknown command: {other}")),
     })
 }

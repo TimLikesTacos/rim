@@ -15,6 +15,8 @@ pub enum Mode {
     Tree,
     /// Typing a fuzzy file search in the sidebar.
     Find,
+    /// Keyboard focus is in the problems panel.
+    Problems,
 }
 
 impl Mode {
@@ -28,6 +30,7 @@ impl Mode {
             Mode::Search => "SEARCH",
             Mode::Tree => "TREE",
             Mode::Find => "FIND",
+            Mode::Problems => "PROBLEMS",
         }
     }
 

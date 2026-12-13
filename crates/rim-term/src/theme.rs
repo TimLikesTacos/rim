@@ -21,6 +21,8 @@ pub const ERROR: Color = RED;
 pub const WARNING: Color = YELLOW;
 pub const CLIPPY: Color = CYAN;
 pub const NOTE: Color = BLUE;
+/// Failing tests.
+pub const TEST: Color = MAGENTA;
 
 pub fn highlight(kind: HighlightKind) -> Style {
     let s = Style::default();
@@ -44,6 +46,7 @@ pub fn highlight(kind: HighlightKind) -> Style {
 pub fn diagnostic_color(source: DiagnosticSource, severity: Severity) -> Color {
     match (source, severity) {
         (DiagnosticSource::Clippy, _) => CLIPPY,
+        (DiagnosticSource::Test, _) => TEST,
         (DiagnosticSource::Compiler, Severity::Error) => ERROR,
         (DiagnosticSource::Compiler, Severity::Warning) => WARNING,
         (DiagnosticSource::Compiler, _) => NOTE,
@@ -139,7 +142,7 @@ pub fn status_mode(mode: Mode) -> Style {
         Mode::Normal => BLUE,
         Mode::Insert => GREEN,
         Mode::Command | Mode::Search => YELLOW,
-        Mode::Tree | Mode::Find => CYAN,
+        Mode::Tree | Mode::Find | Mode::Problems => CYAN,
         // Visual and any future visual-like modes.
         _ => MAGENTA,
     };
@@ -154,8 +157,44 @@ pub fn status_source(source: DiagnosticSource) -> Style {
     let fg = match source {
         DiagnosticSource::Compiler => FG,
         DiagnosticSource::Clippy => CLIPPY,
+        DiagnosticSource::Test => TEST,
     };
     status_bar().fg(fg)
+}
+
+/// Passed-tests count in the status line.
+pub fn status_pass() -> Style {
+    status_bar().fg(GREEN)
+}
+
+/// The watch-mode indicator in the status line.
+pub fn status_watch() -> Style {
+    status_bar().fg(CYAN)
+}
+
+// ---------------------------------------------------------- problems panel
+
+pub fn problems_header() -> Style {
+    Style::default()
+        .bg(BAR_BG)
+        .fg(FG)
+        .add_modifier(Modifier::BOLD)
+}
+
+pub fn problems_path() -> Style {
+    Style::default().fg(GRAY)
+}
+
+pub fn problems_message() -> Style {
+    Style::default().fg(FG)
+}
+
+pub fn problems_clean() -> Style {
+    Style::default().fg(GREEN)
+}
+
+pub fn problems_hint() -> Style {
+    Style::default().fg(GRAY)
 }
 
 pub fn status_count(severity: Severity) -> Style {

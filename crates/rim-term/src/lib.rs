@@ -1,6 +1,7 @@
 //! rim-term: draws an `Editor` with ratatui. Read-only over editor state.
 
 mod diagnostics;
+mod problems;
 mod status;
 mod text;
 pub mod theme;
@@ -39,9 +40,25 @@ pub fn set_cursor_style(mode: Mode) {
 /// Lines reserved below the text area (status line + message/command line).
 const BOTTOM_ROWS: u16 = 2;
 
+/// Rows the problems panel takes (header included), 0 when hidden.
+fn problems_height(total_height: u16, editor: &Editor) -> u16 {
+    if editor.problems.visible {
+        (total_height / 3).clamp(4, 12)
+    } else {
+        0
+    }
+}
+
 /// Height of the text area for a terminal of `total_height` rows.
-pub fn text_height(total_height: u16) -> usize {
-    total_height.saturating_sub(BOTTOM_ROWS).max(1) as usize
+pub fn text_height(total_height: u16, editor: &Editor) -> usize {
+    total_height
+        .saturating_sub(BOTTOM_ROWS + problems_height(total_height, editor))
+        .max(1) as usize
+}
+
+/// Rows of problems the panel can list (its header excluded).
+pub fn problems_rows(total_height: u16, editor: &Editor) -> usize {
+    problems_height(total_height, editor).saturating_sub(1) as usize
 }
 
 pub fn draw(frame: &mut Frame, editor: &Editor, highlights: &[HighlightSpan]) {
@@ -58,12 +75,16 @@ pub fn draw_with_selection(
     selection: Option<(Position, Position)>,
     linewise: bool,
 ) {
-    let [text_area, status_area, cmd_area] = Layout::vertical([
+    let [text_area, problems_area, status_area, cmd_area] = Layout::vertical([
         Constraint::Min(1),
+        Constraint::Length(problems_height(frame.area().height, editor)),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
     .areas(frame.area());
+    if editor.problems.visible {
+        problems::draw(frame, problems_area, editor);
+    }
 
     let text_area = if editor.tree.visible {
         let [tree_area, rest] = Layout::horizontal([
@@ -164,7 +185,7 @@ fn draw_text(
     frame.render_widget(Paragraph::new(lines), area);
 
     // No text cursor while typing in the bottom line or browsing the tree.
-    if editor.mode.is_prompt() || matches!(editor.mode, Mode::Tree | Mode::Find) {
+    if editor.mode.is_prompt() || matches!(editor.mode, Mode::Tree | Mode::Find | Mode::Problems) {
         return;
     }
     let row = editor.cursor.line.checked_sub(editor.scroll);

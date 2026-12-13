@@ -5,11 +5,12 @@ use rim_core::{Diagnostic, DiagnosticSource, Severity};
 
 use crate::theme;
 
-/// Lower is more important: severity first, then compiler before clippy.
+/// Lower is more important: severity first, then compiler, test, clippy.
 fn rank(d: &Diagnostic) -> (Severity, u8) {
     let source = match d.source {
         DiagnosticSource::Compiler => 0,
-        DiagnosticSource::Clippy => 1,
+        DiagnosticSource::Test => 1,
+        DiagnosticSource::Clippy => 2,
     };
     (d.severity, source)
 }
@@ -28,11 +29,12 @@ fn best_on_line<'a>(diags: &[&'a Diagnostic], line: usize) -> Option<&'a Diagnos
 }
 
 /// Gutter sign for `line`: compiler error `E`, compiler warning `W`,
-/// other compiler notes `i`, anything from clippy `C`.
+/// other compiler notes `i`, anything from clippy `C`, failing test `T`.
 pub fn sign(diags: &[&Diagnostic], line: usize) -> Option<(char, Style)> {
     let d = best_on_line(diags, line)?;
     let c = match (d.source, d.severity) {
         (DiagnosticSource::Clippy, _) => 'C',
+        (DiagnosticSource::Test, _) => 'T',
         (DiagnosticSource::Compiler, Severity::Error) => 'E',
         (DiagnosticSource::Compiler, Severity::Warning) => 'W',
         (DiagnosticSource::Compiler, _) => 'i',
@@ -73,10 +75,7 @@ pub fn underlines(
 /// (first line of it only), prefixed with `rustc:` or `clippy:`.
 pub fn eol_message(diags: &[&Diagnostic], line: usize) -> Option<(String, Style)> {
     let d = best_on_line(diags, line)?;
-    let prefix = match d.source {
-        DiagnosticSource::Compiler => "rustc",
-        DiagnosticSource::Clippy => "clippy",
-    };
+    let prefix = d.source.label();
     let msg = d.message.lines().next().unwrap_or("");
     Some((format!("{prefix}: {msg}"), theme::diagnostic_eol(color(d))))
 }

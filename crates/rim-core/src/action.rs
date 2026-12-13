@@ -137,4 +137,13 @@ pub enum Action {
     /// Open the selected result.
     FindOpen,
     FindCancel,
+
+    // --- problems panel ---
+    /// Closed: open and focus. Open: focus. Focused: close.
+    ToggleProblems,
+    ProblemsMove(isize),
+    ProblemsFirst,
+    ProblemsLast,
+    /// Jump to the selected problem's file and position.
+    ProblemsOpen,
 }

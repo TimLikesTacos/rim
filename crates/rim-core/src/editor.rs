@@ -3,7 +3,7 @@ use ropey::Rope;
 use crate::action::{Action, Motion};
 use crate::buffer::{Buffer, Position};
 use crate::config::Config;
-use crate::diagnostic::{Diagnostic, DiagnosticSource, Severity};
+use crate::diagnostic::{Diagnostic, DiagnosticSource, Severity, TestSummary};
 use crate::mode::Mode;
 use crate::tree::FileTree;
 
@@ -56,6 +56,32 @@ enum Op {
     Delete,
     Change,
     Yank,
+}
+
+/// The problems panel at the bottom. Its contents are
+/// [`Editor::problems_list`]; this is just view state.
+#[derive(Debug, Default)]
+pub struct ProblemsPanel {
+    pub visible: bool,
+    pub selected: usize,
+    /// First visible row.
+    pub scroll: usize,
+    /// Rows available for problems, set by the UI each frame.
+    pub height: usize,
+}
+
+impl ProblemsPanel {
+    /// Keep selection valid for `len` problems and inside the window.
+    pub fn clamp(&mut self, len: usize) {
+        self.selected = self.selected.min(len.saturating_sub(1));
+        let h = self.height.max(1);
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + h {
+            self.scroll = self.selected + 1 - h;
+        }
+        self.scroll = self.scroll.min(len.saturating_sub(h));
+    }
 }
 
 /// Per-file state for an open file that isn't the active one. The active
@@ -122,6 +148,12 @@ pub struct Editor {
     pub tree: FileTree,
     /// Where to return after a fuzzy search: (tree was visible, mode).
     find_return: (bool, Mode),
+    /// The problems panel (errors/warnings/test failures across the project).
+    pub problems: ProblemsPanel,
+    /// Totals from the last `cargo test` run.
+    pub test_summary: Option<TestSummary>,
+    /// Re-running check/clippy/test whenever project files change.
+    pub watching: bool,
 }
 
 impl Editor {
@@ -148,6 +180,9 @@ impl Editor {
             hidden: Vec::new(),
             tree: FileTree::default(),
             find_return: (false, Mode::Normal),
+            problems: ProblemsPanel::default(),
+            test_summary: None,
+            watching: false,
         }
     }
 
@@ -375,6 +410,24 @@ impl Editor {
                     None => self.error("no matching file"),
                 }
             }
+            Action::ToggleProblems => {
+                if self.problems.visible && self.mode == Mode::Problems {
+                    self.problems.visible = false;
+                    self.set_mode(Mode::Normal);
+                } else {
+                    self.problems.visible = true;
+                    self.set_mode(Mode::Problems);
+                }
+            }
+            Action::ProblemsMove(n) => {
+                let max = self.problems_list().len().saturating_sub(1);
+                self.problems.selected = self.problems.selected.saturating_add_signed(n).min(max);
+            }
+            Action::ProblemsFirst => self.problems.selected = 0,
+            Action::ProblemsLast => {
+                self.problems.selected = self.problems_list().len().saturating_sub(1)
+            }
+            Action::ProblemsOpen => self.open_problem(),
             Action::TreeOpen => match self.tree.selected_entry().cloned() {
                 Some(e) if e.is_dir => self.tree.toggle(self.tree.selected),
                 Some(e) => {
@@ -505,6 +558,41 @@ impl Editor {
         } else {
             self.error(format!("save failed: {}", failed.join(", ")));
         }
+    }
+
+    /// Every diagnostic in the project, worst first: errors (compiler, then
+    /// failing tests), then warnings; by file and position within each group.
+    pub fn problems_list(&self) -> Vec<&Diagnostic> {
+        let mut v: Vec<&Diagnostic> = self.diagnostics.iter().collect();
+        let rank = |d: &Diagnostic| match (d.severity, d.source) {
+            (Severity::Error, DiagnosticSource::Compiler) => 0,
+            (_, DiagnosticSource::Test) => 1,
+            (Severity::Error, _) => 2,
+            (Severity::Warning, DiagnosticSource::Compiler) => 3,
+            (Severity::Warning, _) => 4,
+            _ => 5,
+        };
+        v.sort_by(|a, b| (rank(a), &a.path, a.start).cmp(&(rank(b), &b.path, b.start)));
+        v
+    }
+
+    fn open_problem(&mut self) {
+        let list = self.problems_list();
+        let Some(d) = list.get(self.problems.selected) else {
+            self.error("no problems");
+            return;
+        };
+        let (path, pos, msg) = (d.path.clone(), d.start, d.message.clone());
+        if !path.is_file() {
+            self.error(format!("no source location: {msg}"));
+            return;
+        }
+        self.open_file(&path);
+        self.set_mode(Mode::Normal);
+        self.cursor = self.buffer.clamp(pos);
+        self.clamp_cursor();
+        self.desired_col = self.cursor.col;
+        self.info(msg.lines().next().unwrap_or_default().to_string());
     }
 
     /// Leave fuzzy search, restoring the tree's visibility and the mode.
@@ -1076,6 +1164,7 @@ impl Editor {
     /// Keep the cursor inside the visible window.
     pub fn scroll_to_cursor(&mut self) {
         self.tree.scroll_to_selected(self.view_height);
+        self.problems.clamp(self.diagnostics.len());
         if let Some(f) = &mut self.tree.finder {
             // One row of the sidebar is the query line.
             f.scroll_to_selected(self.view_height.saturating_sub(1));
@@ -1112,7 +1201,12 @@ fn is_history(action: &Action) -> bool {
         | Action::FindBackspace
         | Action::FindMove(_)
         | Action::FindOpen
-        | Action::FindCancel => true,
+        | Action::FindCancel
+        | Action::ToggleProblems
+        | Action::ProblemsMove(_)
+        | Action::ProblemsFirst
+        | Action::ProblemsLast
+        | Action::ProblemsOpen => true,
         Action::Repeat(_, inner) => is_history(inner),
         _ => false,
     }

@@ -2,6 +2,7 @@ mod app;
 mod commands;
 mod keymap;
 mod todo;
+mod watch;
 
 use std::path::PathBuf;
 

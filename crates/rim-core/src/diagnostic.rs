@@ -2,11 +2,32 @@ use std::path::PathBuf;
 
 use crate::buffer::Position;
 
-/// Where a diagnostic came from. Compiler and clippy are shown differently.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Where a diagnostic came from. Each source is shown distinctly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DiagnosticSource {
     Compiler,
     Clippy,
+    /// A failing test (`cargo test`), located at its panic.
+    Test,
+}
+
+impl DiagnosticSource {
+    /// Short name shown in the UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            DiagnosticSource::Compiler => "rustc",
+            DiagnosticSource::Clippy => "clippy",
+            DiagnosticSource::Test => "test",
+        }
+    }
+}
+
+/// Totals from the last `cargo test` run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TestSummary {
+    pub passed: usize,
+    pub failed: usize,
+    pub ignored: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

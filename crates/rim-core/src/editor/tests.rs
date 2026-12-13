@@ -713,3 +713,44 @@ fn fuzzy_find_opens_and_restores() {
     assert_eq!(e.mode, Mode::Tree);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn problems_panel_sorts_and_jumps() {
+    let dir = temp_files(&[("a.rs", "one\ntwo\nthree\n"), ("b.rs", "x\n")]);
+    let mut e = Editor::new(Buffer::open(&dir.join("b.rs")).unwrap(), Config::default());
+    let d = |file: &str, line, sev, source| Diagnostic {
+        path: dir.join(file),
+        start: Position::new(line, 1),
+        end: Position::new(line, 2),
+        severity: sev,
+        source,
+        code: None,
+        message: format!("{file}:{line}"),
+    };
+    e.diagnostics = vec![
+        d("a.rs", 0, Severity::Warning, DiagnosticSource::Clippy),
+        d("a.rs", 2, Severity::Error, DiagnosticSource::Test),
+        d("b.rs", 0, Severity::Warning, DiagnosticSource::Compiler),
+        d("a.rs", 1, Severity::Error, DiagnosticSource::Compiler),
+    ];
+    let order: Vec<String> = e
+        .problems_list()
+        .iter()
+        .map(|d| d.message.clone())
+        .collect();
+    assert_eq!(order, ["a.rs:1", "a.rs:2", "b.rs:0", "a.rs:0"]);
+
+    e.apply(Action::ToggleProblems);
+    assert_eq!(e.mode, Mode::Problems);
+    e.apply(Action::ProblemsMove(1));
+    e.apply(Action::ProblemsOpen);
+    assert_eq!(e.mode, Mode::Normal);
+    assert_eq!(e.buffer.path(), Some(dir.join("a.rs").as_path()));
+    assert_eq!(e.cursor, Position::new(2, 1));
+    assert!(e.problems.visible);
+    e.apply(Action::ToggleProblems); // focus
+    e.apply(Action::ToggleProblems); // close
+    assert!(!e.problems.visible);
+    e.apply(Action::ProblemsMove(99)); // clamped, no panic
+    std::fs::remove_dir_all(dir).unwrap();
+}

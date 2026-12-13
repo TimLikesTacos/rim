@@ -14,7 +14,7 @@ use std::process::Command;
 use std::sync::mpsc::Sender;
 
 use rim_core::config::RustConfig;
-use rim_core::{Diagnostic, DiagnosticSource, Position, Severity};
+use rim_core::{Diagnostic, DiagnosticSource, Position, Severity, TestSummary};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +23,8 @@ pub enum CheckKind {
     Check,
     /// `cargo clippy`
     Clippy,
+    /// `cargo test`
+    Test,
 }
 
 impl CheckKind {
@@ -30,6 +32,7 @@ impl CheckKind {
         match self {
             CheckKind::Check => DiagnosticSource::Compiler,
             CheckKind::Clippy => DiagnosticSource::Clippy,
+            CheckKind::Test => DiagnosticSource::Test,
         }
     }
 }
@@ -41,6 +44,8 @@ pub struct CheckResult {
     pub diagnostics: Vec<Diagnostic>,
     /// Set if cargo itself couldn't run (not found, bad manifest, ...).
     pub error: Option<String>,
+    /// Pass/fail totals, for `CheckKind::Test` runs that got that far.
+    pub test_summary: Option<TestSummary>,
 }
 
 /// The cargo project `start` (a file or directory) belongs to. Prefers the
@@ -79,6 +84,7 @@ pub fn spawn_check(root: PathBuf, kind: CheckKind, config: RustConfig, tx: Sende
                     kind,
                     diagnostics: Vec::new(),
                     error: Some("internal error while running cargo".into()),
+                    test_summary: None,
                 }
             });
         let _ = tx.send(result);
@@ -87,10 +93,14 @@ pub fn spawn_check(root: PathBuf, kind: CheckKind, config: RustConfig, tx: Sende
 
 /// Run a check and wait for it. `spawn_check` is this on a thread.
 pub fn run_check(root: &Path, kind: CheckKind, config: &RustConfig) -> CheckResult {
+    if kind == CheckKind::Test {
+        return crate::test::run_tests(root);
+    }
     let fail = |error: String| CheckResult {
         kind,
         diagnostics: Vec::new(),
         error: Some(error),
+        test_summary: None,
     };
     let output = match cargo_command(root, kind, config).output() {
         Ok(output) => output,
@@ -110,6 +120,7 @@ pub fn run_check(root: &Path, kind: CheckKind, config: &RustConfig) -> CheckResu
         kind,
         diagnostics: all.into_iter().filter(|d| keep(d, kind, config)).collect(),
         error: None,
+        test_summary: None,
     }
 }
 
@@ -128,6 +139,7 @@ fn cargo_command(root: &Path, kind: CheckKind, config: &RustConfig) -> Command {
                 .arg("--target-dir")
                 .arg(target.join("rim-clippy"));
         }
+        CheckKind::Test => unreachable!("tests run through crate::test"),
     }
     cmd.args(["--message-format=json", "--all-targets", "--color=never"]);
     if kind == CheckKind::Clippy && config.clippy.pedantic {
@@ -166,6 +178,8 @@ fn keep(d: &Diagnostic, kind: CheckKind, config: &RustConfig) -> bool {
                 .iter()
                 .any(|i| i.strip_prefix("clippy::").unwrap_or(i) == lint)
         }
+        // Test failures are never filtered.
+        CheckKind::Test => true,
     }
 }
 

@@ -37,6 +37,7 @@ impl Keymap {
             Mode::Insert => insert(key),
             Mode::Tree => self.tree(key),
             Mode::Find => find(key),
+            Mode::Problems => self.problems(key),
             Mode::Command => prompt(key, command_line, |line| Outcome::Submit(line.to_string())),
             Mode::Search => prompt(key, command_line, |line| {
                 Outcome::Actions(vec![
@@ -83,6 +84,7 @@ impl Keymap {
                 'r' if !visual => one(Redo),
                 'b' => one(ToggleTree),
                 'p' => one(FindStart),
+                'e' => one(ToggleProblems),
                 '^' | '6' => one(AlternateFile),
                 'd' => one(Move(Motion::PageDown)),
                 'u' => one(Move(Motion::PageUp)),
@@ -223,6 +225,35 @@ impl Keymap {
             _ => return Outcome::None,
         };
         one(action)
+    }
+
+    /// Problems panel: j/k move, Enter/l jump, q close, Esc/Ctrl-l back.
+    fn problems(&mut self, key: KeyEvent) -> Outcome {
+        use Action::*;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let prefix = self.prefix.take();
+        one(match key.code {
+            KeyCode::Char('e') if ctrl => ToggleProblems,
+            KeyCode::Char('b') if ctrl => ToggleTree,
+            KeyCode::Char('p') if ctrl => FindStart,
+            KeyCode::Char('l') if ctrl => SetMode(Mode::Normal),
+            KeyCode::Char('d') if ctrl => ProblemsMove(5),
+            KeyCode::Char('u') if ctrl => ProblemsMove(-5),
+            _ if ctrl => return Outcome::None,
+            KeyCode::Esc => SetMode(Mode::Normal),
+            KeyCode::Char('j') | KeyCode::Down => ProblemsMove(1),
+            KeyCode::Char('k') | KeyCode::Up => ProblemsMove(-1),
+            KeyCode::Char('l') | KeyCode::Enter => ProblemsOpen,
+            KeyCode::Char('G') => ProblemsLast,
+            KeyCode::Char('g') if prefix == Some('g') => ProblemsFirst,
+            KeyCode::Char('g') => {
+                self.prefix = Some('g');
+                return Outcome::None;
+            }
+            KeyCode::Char('q') => ToggleProblems,
+            KeyCode::Char(':') => SetMode(Mode::Command),
+            _ => return Outcome::None,
+        })
     }
 
     fn visual_command(&mut self, c: char) -> Outcome {
@@ -424,6 +455,9 @@ mod tests {
         assert_eq!(keys(Mode::Tree, "q"), vec![ToggleTree]);
         assert_eq!(keys(Mode::Tree, "/"), vec![FindStart]);
         assert_eq!(keys(Mode::Find, "j"), vec![FindInput('j')]);
+        assert_eq!(keys(Mode::Problems, "j"), vec![ProblemsMove(1)]);
+        assert_eq!(keys(Mode::Problems, "gg"), vec![ProblemsFirst]);
+        assert_eq!(keys(Mode::Problems, "\n"), vec![]);
         let mut km = Keymap::default();
         let ctrl_b = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
         let Outcome::Actions(a) = km.handle(Mode::Normal, ctrl_b, "") else {
