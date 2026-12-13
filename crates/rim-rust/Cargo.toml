@@ -12,3 +12,6 @@ streaming-iterator = "0.1"
 tree-sitter = "0.27"
 tree-sitter-rust = "0.24"
 toml.workspace = true
+tree-sitter-yaml = "0.7"
+tree-sitter-toml-ng = "0.7"
+tree-sitter-md = "0.5"

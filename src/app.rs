@@ -11,6 +11,7 @@ use ratatui::crossterm::event::{
     self, Event, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
 };
 use rim_core::{Action, DiagnosticSource, Editor, Mode, Popup, PopupKind, Severity};
+use rim_rust::highlight::Language;
 use rim_rust::lsp::{self, LspEvent, Server};
 use rim_rust::{CheckKind, CheckResult, Highlighter};
 use rim_term::Hit;
@@ -29,9 +30,10 @@ const SPINNER_TICK: Duration = Duration::from_millis(100);
 pub struct App {
     editor: Editor,
     keymap: Keymap,
-    /// One incremental highlighter per document, with the buffer version
-    /// its spans were computed for (versions are unique across buffers).
-    highlighters: HashMap<usize, (Highlighter, u64)>,
+    /// One incremental highlighter per document, with its language and the
+    /// buffer version its spans were computed for (versions are unique
+    /// across buffers).
+    highlighters: HashMap<usize, (Highlighter, Language, u64)>,
     highlights: rim_term::Highlights,
     project_root: Option<PathBuf>,
     check_tx: Sender<CheckResult>,
@@ -279,24 +281,30 @@ impl App {
         for view in self.editor.views() {
             let buffer = view.buffer;
             let v = buffer.version();
+            // By file name; an unsaved scratch buffer is Rust.
+            let lang = match buffer.path() {
+                Some(p) => Language::for_path(p),
+                None => Some(Language::Rust),
+            };
+            let Some(lang) = lang else {
+                // No grammar (or no longer one, after :saveas): plain.
+                self.highlighters.remove(&view.doc_id);
+                self.highlights.remove(&view.doc_id);
+                continue;
+            };
             let entry = self
                 .highlighters
                 .entry(view.doc_id)
-                .or_insert_with(|| (Highlighter::new(), u64::MAX));
-            if entry.1 == v {
+                .or_insert_with(|| (Highlighter::for_language(lang), lang, u64::MAX));
+            if entry.1 != lang {
+                *entry = (Highlighter::for_language(lang), lang, u64::MAX);
+            }
+            if entry.2 == v {
                 continue;
             }
-            entry.1 = v;
-            // Rust only: Cargo.toml, README.md etc. are shown plain.
-            let is_rust = buffer
-                .path()
-                .is_none_or(|p| p.extension().is_some_and(|e| e == "rs"));
-            let spans = if is_rust {
-                entry.0.highlight(buffer.text())
-            } else {
-                Vec::new()
-            };
-            self.highlights.insert(view.doc_id, spans);
+            entry.2 = v;
+            self.highlights
+                .insert(view.doc_id, entry.0.highlight(buffer.text()));
         }
     }
 
