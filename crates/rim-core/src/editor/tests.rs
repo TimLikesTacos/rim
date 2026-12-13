@@ -677,3 +677,39 @@ fn tree_open_file_focuses_editor() {
     assert_eq!(e.mode, Mode::Normal);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn fuzzy_find_opens_and_restores() {
+    let dir = temp_files(&[("alpha.rs", "a\n"), ("beta.rs", "b\n")]);
+    let mut e = Editor::new(
+        Buffer::open(&dir.join("alpha.rs")).unwrap(),
+        Config::default(),
+    );
+    e.tree = FileTree::new(dir.clone());
+
+    // From normal mode with the tree hidden: hidden again afterwards.
+    e.apply(Action::FindStart);
+    assert_eq!(e.mode, Mode::Find);
+    assert!(e.tree.visible);
+    for c in "bet".chars() {
+        e.apply(Action::FindInput(c));
+    }
+    e.apply(Action::FindOpen);
+    assert_eq!(text(&e), "b");
+    assert_eq!(e.mode, Mode::Normal);
+    assert!(!e.tree.visible);
+    assert!(e.tree.finder.is_none());
+
+    // From the tree: Esc goes back to the tree.
+    e.apply(Action::ToggleTree);
+    e.apply(Action::FindStart);
+    e.apply(Action::FindCancel);
+    assert_eq!(e.mode, Mode::Tree);
+    assert!(e.tree.visible);
+
+    // Backspace on an empty query cancels too.
+    e.apply(Action::FindStart);
+    e.apply(Action::FindBackspace);
+    assert_eq!(e.mode, Mode::Tree);
+    std::fs::remove_dir_all(dir).unwrap();
+}

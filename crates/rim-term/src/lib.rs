@@ -164,7 +164,7 @@ fn draw_text(
     frame.render_widget(Paragraph::new(lines), area);
 
     // No text cursor while typing in the bottom line or browsing the tree.
-    if editor.mode.is_prompt() || editor.mode == Mode::Tree {
+    if editor.mode.is_prompt() || matches!(editor.mode, Mode::Tree | Mode::Find) {
         return;
     }
     let row = editor.cursor.line.checked_sub(editor.scroll);

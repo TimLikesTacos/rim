@@ -13,6 +13,8 @@ pub enum Mode {
     Search,
     /// Keyboard focus is in the file tree sidebar.
     Tree,
+    /// Typing a fuzzy file search in the sidebar.
+    Find,
 }
 
 impl Mode {
@@ -25,6 +27,7 @@ impl Mode {
             Mode::VisualLine => "V-LINE",
             Mode::Search => "SEARCH",
             Mode::Tree => "TREE",
+            Mode::Find => "FIND",
         }
     }
 

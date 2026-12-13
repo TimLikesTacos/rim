@@ -32,7 +32,128 @@ pub struct FileTree {
     /// First visible row.
     pub scroll: usize,
     pub visible: bool,
+    /// Fuzzy file search, while active (replaces the tree view).
+    pub finder: Option<Finder>,
     loaded: bool,
+}
+
+/// One fuzzy-search result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindMatch {
+    pub path: PathBuf,
+    /// Path relative to the tree root, as shown.
+    pub display: String,
+    /// Char indices into `display` that matched the query (sorted).
+    pub indices: Vec<u32>,
+}
+
+/// Fuzzy file search over every (non-ignored) file under the root.
+#[derive(Debug, Default)]
+pub struct Finder {
+    pub query: String,
+    pub matches: Vec<FindMatch>,
+    /// Total number of files searched.
+    pub total: usize,
+    pub selected: usize,
+    pub scroll: usize,
+    /// Relative paths of all files.
+    files: Vec<String>,
+}
+
+/// Most results kept; nobody scrolls past this.
+const MAX_MATCHES: usize = 500;
+
+impl Finder {
+    fn new(root: &Path) -> Self {
+        let walker = ignore::WalkBuilder::new(root)
+            .hidden(false)
+            .require_git(false)
+            .filter_entry(|e| e.file_name() != ".git")
+            .build();
+        let mut files: Vec<String> = walker
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+            .filter_map(|e| {
+                e.path()
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .collect();
+        files.sort();
+        let mut f = Self {
+            total: files.len(),
+            files,
+            ..Self::default()
+        };
+        f.rematch(root);
+        f
+    }
+
+    fn rematch(&mut self, root: &Path) {
+        use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+        use nucleo_matcher::{Config, Matcher, Utf32Str};
+
+        self.selected = 0;
+        self.scroll = 0;
+        let to_match = |display: &String, indices: Vec<u32>| FindMatch {
+            path: root.join(display),
+            display: display.clone(),
+            indices,
+        };
+        if self.query.trim().is_empty() {
+            self.matches = self
+                .files
+                .iter()
+                .take(MAX_MATCHES)
+                .map(|d| to_match(d, Vec::new()))
+                .collect();
+            return;
+        }
+        let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+        let pattern = Pattern::parse(&self.query, CaseMatching::Smart, Normalization::Smart);
+        let mut buf = Vec::new();
+        let mut scored: Vec<(u32, &String)> = self
+            .files
+            .iter()
+            .filter_map(|f| {
+                pattern
+                    .score(Utf32Str::new(f, &mut buf), &mut matcher)
+                    .map(|s| (s, f))
+            })
+            .collect();
+        // Best score first; ties go to the shorter path.
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then(a.1.len().cmp(&b.1.len()))
+                .then(a.1.cmp(b.1))
+        });
+        scored.truncate(MAX_MATCHES);
+        self.matches = scored
+            .into_iter()
+            .map(|(_, f)| {
+                let mut indices = Vec::new();
+                pattern.indices(Utf32Str::new(f, &mut buf), &mut matcher, &mut indices);
+                indices.sort_unstable();
+                indices.dedup();
+                to_match(f, indices)
+            })
+            .collect();
+    }
+
+    pub fn selected_match(&self) -> Option<&FindMatch> {
+        self.matches.get(self.selected)
+    }
+
+    /// Keep the selection inside a window of `height` result rows.
+    pub fn scroll_to_selected(&mut self, height: usize) {
+        let h = height.max(1);
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + h {
+            self.scroll = self.selected + 1 - h;
+        }
+    }
 }
 
 impl FileTree {
@@ -48,6 +169,37 @@ impl FileTree {
         if !self.loaded {
             self.entries = list_dir(&self.root, 0);
             self.loaded = true;
+        }
+    }
+
+    /// Start a fuzzy search (reads the whole tree from disk).
+    pub fn start_find(&mut self) {
+        self.finder = Some(Finder::new(&self.root));
+    }
+
+    pub fn find_input(&mut self, c: char) {
+        if let Some(f) = &mut self.finder {
+            f.query.push(c);
+            f.rematch(&self.root);
+        }
+    }
+
+    /// Returns false if the query was already empty.
+    pub fn find_backspace(&mut self) -> bool {
+        let Some(f) = &mut self.finder else {
+            return false;
+        };
+        if f.query.pop().is_none() {
+            return false;
+        }
+        f.rematch(&self.root);
+        true
+    }
+
+    pub fn find_move(&mut self, delta: isize) {
+        if let Some(f) = &mut self.finder {
+            let max = f.matches.len().saturating_sub(1);
+            f.selected = f.selected.saturating_add_signed(delta).min(max);
         }
     }
 
@@ -314,6 +466,36 @@ mod tests {
                 "README.md"
             ]
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fuzzy_find() {
+        let dir = project();
+        let mut t = FileTree::new(dir.clone());
+        t.start_find();
+        let f = t.finder.as_ref().unwrap();
+        // target/ is gitignored; .gitignore itself is listed.
+        assert_eq!(f.total, 5, "{:?}", f.matches);
+        assert!(f.matches.iter().all(|m| !m.display.starts_with("target")));
+
+        for c in "umod".chars() {
+            t.find_input(c);
+        }
+        let f = t.finder.as_ref().unwrap();
+        assert_eq!(f.matches[0].display, "src/ui/mod.rs");
+        assert_eq!(f.matches[0].path, dir.join("src/ui/mod.rs"));
+        assert!(!f.matches[0].indices.is_empty());
+
+        for c in "zzz".chars() {
+            t.find_input(c);
+        }
+        assert!(t.finder.as_ref().unwrap().matches.is_empty());
+        for _ in 0..7 {
+            t.find_backspace();
+        }
+        assert!(!t.find_backspace());
+        assert_eq!(t.finder.as_ref().unwrap().matches.len(), 5);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

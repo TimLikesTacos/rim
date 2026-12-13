@@ -127,4 +127,14 @@ pub enum Action {
     TreeCollapse,
     /// Re-read the directory from disk.
     TreeRefresh,
+
+    // --- fuzzy file search (in the sidebar) ---
+    FindStart,
+    FindInput(char),
+    /// Delete a char; on an empty query, cancel.
+    FindBackspace,
+    FindMove(isize),
+    /// Open the selected result.
+    FindOpen,
+    FindCancel,
 }

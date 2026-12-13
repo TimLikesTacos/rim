@@ -120,6 +120,8 @@ pub struct Editor {
     hidden: Vec<Document>,
     /// The file tree sidebar.
     pub tree: FileTree,
+    /// Where to return after a fuzzy search: (tree was visible, mode).
+    find_return: (bool, Mode),
 }
 
 impl Editor {
@@ -145,6 +147,7 @@ impl Editor {
             should_quit: false,
             hidden: Vec::new(),
             tree: FileTree::default(),
+            find_return: (false, Mode::Normal),
         }
     }
 
@@ -338,6 +341,40 @@ impl Editor {
             Action::TreeLast => self.tree.select_last(),
             Action::TreeCollapse => self.tree.collapse_or_parent(),
             Action::TreeRefresh => self.tree.refresh(),
+            Action::FindStart => {
+                if self.mode != Mode::Find {
+                    self.find_return = (self.tree.visible, self.mode);
+                }
+                self.tree.visible = true;
+                self.tree.ensure_loaded();
+                self.tree.start_find();
+                self.set_mode(Mode::Find);
+            }
+            Action::FindInput(c) => self.tree.find_input(c),
+            Action::FindBackspace => {
+                if !self.tree.find_backspace() {
+                    self.end_find();
+                }
+            }
+            Action::FindMove(n) => self.tree.find_move(n),
+            Action::FindCancel => self.end_find(),
+            Action::FindOpen => {
+                let path = self
+                    .tree
+                    .finder
+                    .as_ref()
+                    .and_then(|f| f.selected_match())
+                    .map(|m| m.path.clone());
+                match path {
+                    Some(p) => {
+                        self.end_find();
+                        self.open_file(&p);
+                        self.tree.reveal(&p);
+                        self.set_mode(Mode::Normal);
+                    }
+                    None => self.error("no matching file"),
+                }
+            }
             Action::TreeOpen => match self.tree.selected_entry().cloned() {
                 Some(e) if e.is_dir => self.tree.toggle(self.tree.selected),
                 Some(e) => {
@@ -468,6 +505,23 @@ impl Editor {
         } else {
             self.error(format!("save failed: {}", failed.join(", ")));
         }
+    }
+
+    /// Leave fuzzy search, restoring the tree's visibility and the mode.
+    fn end_find(&mut self) {
+        self.tree.finder = None;
+        let (visible, mode) = self.find_return;
+        self.tree.visible = visible;
+        let mode = if mode == Mode::Tree && !visible {
+            Mode::Normal
+        } else {
+            mode
+        };
+        self.set_mode(if mode == Mode::Find {
+            Mode::Normal
+        } else {
+            mode
+        });
     }
 
     fn focus_tree(&mut self) {
@@ -1022,6 +1076,10 @@ impl Editor {
     /// Keep the cursor inside the visible window.
     pub fn scroll_to_cursor(&mut self) {
         self.tree.scroll_to_selected(self.view_height);
+        if let Some(f) = &mut self.tree.finder {
+            // One row of the sidebar is the query line.
+            f.scroll_to_selected(self.view_height.saturating_sub(1));
+        }
         let h = self.view_height.max(1);
         if self.cursor.line < self.scroll {
             self.scroll = self.cursor.line;
@@ -1048,7 +1106,13 @@ fn is_history(action: &Action) -> bool {
         | Action::TreeLast
         | Action::TreeOpen
         | Action::TreeCollapse
-        | Action::TreeRefresh => true,
+        | Action::TreeRefresh
+        | Action::FindStart
+        | Action::FindInput(_)
+        | Action::FindBackspace
+        | Action::FindMove(_)
+        | Action::FindOpen
+        | Action::FindCancel => true,
         Action::Repeat(_, inner) => is_history(inner),
         _ => false,
     }

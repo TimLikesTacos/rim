@@ -18,4 +18,4 @@ pub use diagnostic::{Diagnostic, DiagnosticSource, Severity};
 pub use editor::{Editor, Message, MessageKind, Register};
 pub use highlight::{HighlightKind, HighlightSpan};
 pub use mode::Mode;
-pub use tree::{FileTree, TreeEntry};
+pub use tree::{FileTree, FindMatch, Finder, TreeEntry};

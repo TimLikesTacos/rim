@@ -112,6 +112,20 @@ pub fn tree_selected_unfocused() -> Style {
     Style::default().bg(BAR_BG)
 }
 
+/// Query line of the fuzzy finder.
+pub fn find_prompt() -> Style {
+    Style::default().fg(CYAN).add_modifier(Modifier::BOLD)
+}
+
+pub fn find_count() -> Style {
+    Style::default().fg(GRAY)
+}
+
+/// Chars of a result that matched the query.
+pub fn find_match() -> Style {
+    Style::default().fg(YELLOW).add_modifier(Modifier::BOLD)
+}
+
 pub fn tree_border() -> Style {
     Style::default().fg(GRAY)
 }
@@ -125,7 +139,7 @@ pub fn status_mode(mode: Mode) -> Style {
         Mode::Normal => BLUE,
         Mode::Insert => GREEN,
         Mode::Command | Mode::Search => YELLOW,
-        Mode::Tree => CYAN,
+        Mode::Tree | Mode::Find => CYAN,
         // Visual and any future visual-like modes.
         _ => MAGENTA,
     };

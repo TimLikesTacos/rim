@@ -36,6 +36,7 @@ impl Keymap {
             Mode::Visual | Mode::VisualLine => self.normal(key, true),
             Mode::Insert => insert(key),
             Mode::Tree => self.tree(key),
+            Mode::Find => find(key),
             Mode::Command => prompt(key, command_line, |line| Outcome::Submit(line.to_string())),
             Mode::Search => prompt(key, command_line, |line| {
                 Outcome::Actions(vec![
@@ -81,6 +82,7 @@ impl Keymap {
             return match c {
                 'r' if !visual => one(Redo),
                 'b' => one(ToggleTree),
+                'p' => one(FindStart),
                 '^' | '6' => one(AlternateFile),
                 'd' => one(Move(Motion::PageDown)),
                 'u' => one(Move(Motion::PageUp)),
@@ -196,6 +198,7 @@ impl Keymap {
         let prefix = self.prefix.take();
         let action = match key.code {
             KeyCode::Char('b') if ctrl => ToggleTree,
+            KeyCode::Char('p') if ctrl => FindStart,
             KeyCode::Char('l') if ctrl => SetMode(Mode::Normal),
             KeyCode::Char('d') if ctrl => TreeMove(10),
             KeyCode::Char('u') if ctrl => TreeMove(-10),
@@ -214,6 +217,7 @@ impl Keymap {
                 return Outcome::None;
             }
             KeyCode::Char('r') => TreeRefresh,
+            KeyCode::Char('/') => FindStart,
             KeyCode::Char('q') => ToggleTree,
             KeyCode::Char(':') => SetMode(Mode::Command),
             _ => return Outcome::None,
@@ -270,6 +274,27 @@ fn char_motion(c: char) -> Option<Motion> {
         '^' => Motion::LineFirstNonBlank,
         '$' => Motion::LineEnd,
         _ => return None,
+    })
+}
+
+/// Fuzzy file search: typing edits the query; arrows / Ctrl-n/p / Ctrl-j/k
+/// pick a result.
+fn find(key: KeyEvent) -> Outcome {
+    use Action::*;
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    one(match key.code {
+        KeyCode::Esc => FindCancel,
+        KeyCode::Enter => FindOpen,
+        KeyCode::Backspace => FindBackspace,
+        KeyCode::Down => FindMove(1),
+        KeyCode::Up => FindMove(-1),
+        KeyCode::PageDown => FindMove(10),
+        KeyCode::PageUp => FindMove(-10),
+        KeyCode::Char('n' | 'j') if ctrl => FindMove(1),
+        KeyCode::Char('p' | 'k') if ctrl => FindMove(-1),
+        KeyCode::Char('c') if ctrl => FindCancel,
+        KeyCode::Char(c) if !ctrl => FindInput(c),
+        _ => return Outcome::None,
     })
 }
 
@@ -397,6 +422,8 @@ mod tests {
         assert_eq!(keys(Mode::Tree, "l"), vec![TreeOpen]);
         assert_eq!(keys(Mode::Tree, "h"), vec![TreeCollapse]);
         assert_eq!(keys(Mode::Tree, "q"), vec![ToggleTree]);
+        assert_eq!(keys(Mode::Tree, "/"), vec![FindStart]);
+        assert_eq!(keys(Mode::Find, "j"), vec![FindInput('j')]);
         let mut km = Keymap::default();
         let ctrl_b = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
         let Outcome::Actions(a) = km.handle(Mode::Normal, ctrl_b, "") else {

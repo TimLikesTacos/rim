@@ -7,7 +7,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
-use rim_core::{Editor, Mode, Severity};
+use rim_core::{Editor, Finder, Mode, Severity};
 
 use crate::theme;
 
@@ -22,6 +22,11 @@ pub fn draw(frame: &mut Frame, area: Rect, editor: &Editor) {
         .border_style(theme::tree_border());
     let inner = block.inner(area);
     frame.render_widget(block, area);
+
+    if let Some(finder) = &editor.tree.finder {
+        draw_finder(frame, inner, finder);
+        return;
+    }
 
     let tree = &editor.tree;
     let focused = editor.mode == Mode::Tree;
@@ -68,6 +73,64 @@ pub fn draw(frame: &mut Frame, area: Rect, editor: &Editor) {
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Query line on top, ranked results below, matched chars highlighted.
+fn draw_finder(frame: &mut Frame, area: Rect, finder: &Finder) {
+    let width = area.width as usize;
+    let count = format!(" {}/{}", finder.matches.len(), finder.total);
+    let prompt = format!("> {}", finder.query);
+    // Keep the end of a long query visible.
+    let room = width.saturating_sub(count.chars().count()).max(1);
+    let skip = (prompt.chars().count() + 1).saturating_sub(room);
+    let shown: String = prompt.chars().skip(skip).collect();
+    let pad = width.saturating_sub(shown.chars().count() + count.chars().count());
+    let mut lines = vec![Line::from(vec![
+        Span::styled(shown.clone(), theme::find_prompt()),
+        Span::raw(" ".repeat(pad)),
+        Span::styled(count, theme::find_count()),
+    ])];
+
+    let rows = (area.height as usize).saturating_sub(1);
+    for (i, m) in finder
+        .matches
+        .iter()
+        .enumerate()
+        .skip(finder.scroll)
+        .take(rows)
+    {
+        // Long paths: drop leading chars so the file name stays visible.
+        let n = m.display.chars().count();
+        let cut = n.saturating_sub(width);
+        let mut spans: Vec<Span> = Vec::new();
+        if cut > 0 {
+            spans.push(Span::styled("…", theme::find_count()));
+        }
+        let mut idx = m.indices.iter().peekable();
+        for (ci, ch) in m.display.chars().enumerate() {
+            let hit = idx.next_if(|&&x| x as usize == ci).is_some();
+            if ci < cut + usize::from(cut > 0) {
+                continue;
+            }
+            let style = if hit {
+                theme::find_match()
+            } else {
+                theme::tree_file()
+            };
+            spans.push(Span::styled(ch.to_string(), style));
+        }
+        let used: usize = spans.iter().map(|s| s.width()).sum();
+        spans.push(Span::raw(" ".repeat(width.saturating_sub(used))));
+        let row_style = if i == finder.selected {
+            theme::tree_selected_focused()
+        } else {
+            Style::default()
+        };
+        lines.push(Line::from(spans).style(row_style));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+    let x = area.x + (shown.chars().count() as u16).min(area.width.saturating_sub(1));
+    frame.set_cursor_position((x, area.y));
 }
 
 /// Colour of the most severe error/warning in `path` (or under it, for dirs).
