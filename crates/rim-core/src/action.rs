@@ -184,4 +184,6 @@ pub enum Action {
     /// Apply edits to files (open or not): a rust-analyzer rename.
     /// Files are changed in memory; save with `:wa`.
     ApplyEdits(Vec<crate::textedit::FileEdit>),
+    /// Make this the active location list (search results, references).
+    ShowLocations(crate::location::LocationList),
 }

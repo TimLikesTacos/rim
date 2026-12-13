@@ -200,6 +200,8 @@ pub struct Editor {
     /// keeps them within the screen); None for the default size.
     pub tree_width: Option<u16>,
     pub problems_size: Option<u16>,
+    /// The active location list (search results, references), if any.
+    pub locations: Option<crate::location::LocationList>,
 }
 
 impl Editor {
@@ -246,6 +248,7 @@ impl Editor {
             git_branch: None,
             tree_width: None,
             problems_size: None,
+            locations: None,
         }
     }
 
@@ -446,6 +449,10 @@ impl Editor {
                 self.problems.selected = i.min(self.diagnostics.len().saturating_sub(1));
             }
             Action::ApplyEdits(files) => self.apply_file_edits(files),
+            Action::ShowLocations(list) => {
+                self.info(format!("{}: {} result(s)", list.title, list.items.len()));
+                self.locations = Some(list);
+            }
             Action::CommandPrefill(text) => {
                 self.set_mode(Mode::Command);
                 self.command_line = text;
@@ -1448,7 +1455,8 @@ fn is_history(action: &Action) -> bool {
         | Action::NextError
         | Action::PrevError
         | Action::ResizeStart
-        | Action::Resize(_) => true,
+        | Action::Resize(_)
+        | Action::ShowLocations(_) => true,
         Action::Repeat(_, inner) => is_history(inner),
         _ => false,
     }
