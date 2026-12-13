@@ -17,6 +17,8 @@ pub enum Mode {
     Find,
     /// Keyboard focus is in the problems panel.
     Problems,
+    /// Keys go to the terminal panel's program.
+    Terminal,
 }
 
 impl Mode {
@@ -31,6 +33,7 @@ impl Mode {
             Mode::Tree => "TREE",
             Mode::Find => "FIND",
             Mode::Problems => "PROBLEMS",
+            Mode::Terminal => "TERMINAL",
         }
     }
 

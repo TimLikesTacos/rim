@@ -35,3 +35,12 @@ pub struct HighlightSpan {
     pub end_col: usize,
     pub kind: HighlightKind,
 }
+
+/// A misspelled word on one line. Columns are char indices, `end_col`
+/// exclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Misspelling {
+    pub line: usize,
+    pub start_col: usize,
+    pub end_col: usize,
+}

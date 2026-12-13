@@ -6,6 +6,7 @@ mod locations;
 mod popup;
 mod problems;
 mod status;
+mod terminal;
 mod text;
 pub mod theme;
 mod tree;
@@ -20,7 +21,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use std::collections::HashMap;
 
-use rim_core::{Area, Buffer, Diagnostic, Editor, HighlightSpan, Mode, Position, ViewInfo};
+use rim_core::{
+    Area, Buffer, Diagnostic, Editor, HighlightSpan, Misspelling, Mode, Position, ViewInfo,
+};
 
 pub use hit::{Hit, hit_test};
 pub use popup::rows as popup_rows;
@@ -70,6 +73,19 @@ fn problems_height(total_height: u16, editor: &Editor) -> u16 {
     }
 }
 
+/// Rows the terminal panel takes (header included), 0 when hidden.
+fn terminal_height(total_height: u16, editor: &Editor) -> u16 {
+    if !editor.terminal.visible {
+        return 0;
+    }
+    let max = total_height.saturating_sub(6).max(3);
+    editor
+        .terminal
+        .size
+        .unwrap_or((total_height * 2 / 5).clamp(8, 30))
+        .clamp(3, max)
+}
+
 /// Rows of problems the panel can list (its header excluded).
 pub fn problems_rows(total_height: u16, editor: &Editor) -> usize {
     problems_height(total_height, editor).saturating_sub(1) as usize
@@ -85,6 +101,8 @@ pub struct Regions {
     pub tree: Option<Rect>,
     /// Problems panel (header included), if visible.
     pub problems: Option<Rect>,
+    /// Terminal panel (header included), if visible.
+    pub terminal: Option<Rect>,
     /// All views (splits) together.
     pub text: Rect,
     pub status: Rect,
@@ -92,9 +110,10 @@ pub struct Regions {
 }
 
 pub fn regions(total: Rect, editor: &Editor) -> Regions {
-    let [main, problems, status, command] = Layout::vertical([
+    let [main, problems, terminal, status, command] = Layout::vertical([
         Constraint::Min(1),
         Constraint::Length(problems_height(total.height, editor)),
+        Constraint::Length(terminal_height(total.height, editor)),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
@@ -112,6 +131,7 @@ pub fn regions(total: Rect, editor: &Editor) -> Regions {
     Regions {
         tree,
         problems: editor.problems.visible.then_some(problems),
+        terminal: editor.terminal.visible.then_some(terminal),
         text,
         status,
         command,
@@ -150,6 +170,9 @@ pub fn draw_with_selection(
     }
     if let Some(area) = r.tree {
         tree::draw(frame, area, editor);
+    }
+    if let Some(area) = r.terminal {
+        terminal::draw(frame, area, editor);
     }
     let views = editor.views_in(to_area(r.text));
     for view in &views {
@@ -199,7 +222,8 @@ fn gutter(
     };
     let width = number_width(editor, buf);
     let n = if editor.config.editor.relative_line_numbers && line_idx != cursor_line {
-        line_idx.abs_diff(cursor_line)
+        // Rows apart on screen, so `5j` lands on the line marked 5.
+        buf.folds().row_distance(line_idx, cursor_line)
     } else {
         line_idx + 1
     };
@@ -280,19 +304,42 @@ fn draw_view(
         .filter(|d| path.is_some() && Some(d.path.as_path()) == path)
         .collect();
 
+    let misspelled: &[Misspelling] = if editor.spell_check {
+        editor
+            .misspellings
+            .get(&view.doc_id)
+            .map_or(&[][..], Vec::as_slice)
+    } else {
+        &[]
+    };
+
     let mut lines = Vec::with_capacity(area.height as usize);
-    for row in 0..area.height as usize {
-        let line_idx = view.scroll + row;
-        if line_idx >= buf.line_count() {
+    // Closed folds take one row (their header); the lines they hide are skipped.
+    let mut visible = buf.folds().visible_lines(view.scroll, buf.line_count());
+    for _ in 0..area.height as usize {
+        let Some(line_idx) = visible.next() else {
             lines.push(Line::from(Span::styled("~", theme::tilde())));
             continue;
-        }
+        };
         let line = buf.line_string(line_idx);
         let line_len = line.chars().count();
+        // Spelling first: diagnostics on the same chars win.
+        let mut underlines: Vec<(usize, usize, ratatui::style::Color)> = misspelled
+            .iter()
+            .filter(|m| m.line == line_idx)
+            .map(|m| (m.start_col, m.end_col, theme::SPELLING))
+            .collect();
+        underlines.extend(diagnostics::underlines(&diags, line_idx, line_len));
+        let marker = buf.folds().shown_fold(line_idx).map(|f| {
+            let n = f.len();
+            let s = if n == 1 { "" } else { "s" };
+            (format!(" ⋯ {n} line{s} "), theme::fold_marker())
+        });
         let deco = text::Decorations {
             highlights: line_highlights(highlights, line_idx),
-            underlines: diagnostics::underlines(&diags, line_idx, line_len),
+            underlines,
             selection: text::selection_range(selection, linewise, line_idx, line_len),
+            marker,
             eol: diagnostics::eol_message(&diags, line_idx),
         };
         let mut spans = gutter(editor, buf, view.cursor.line, &diags, line_idx);
@@ -305,11 +352,17 @@ fn draw_view(
     // bottom line or browsing the tree / problems.
     if !view.active
         || editor.mode.is_prompt()
-        || matches!(editor.mode, Mode::Tree | Mode::Find | Mode::Problems)
+        || matches!(
+            editor.mode,
+            Mode::Tree | Mode::Find | Mode::Problems | Mode::Terminal
+        )
     {
         return;
     }
-    let row = view.cursor.line.checked_sub(view.scroll);
+    let folds = buf.folds();
+    let top = folds.skip_up(view.scroll);
+    let row = (view.cursor.line >= top)
+        .then(|| folds.visible_count(top, view.cursor.line).saturating_sub(1));
     if let Some(row) = row.filter(|&r| r < area.height as usize) {
         let vcol = text::visual_col(&cursor_line, view.cursor.col, tab) - hscroll;
         let x = (area.x + gutter_w + vcol as u16).min(area.right().saturating_sub(1));
@@ -529,6 +582,50 @@ mod tests {
         let selected = |x: u16, y: u16| buf[(x, y)].bg == bg;
         assert!((5..9).all(|x| selected(x, 0) && selected(x, 1)));
         assert!(!selected(9, 0) && !selected(5, 2));
+    }
+
+    #[test]
+    fn folds_and_misspellings_drawn() {
+        use rim_core::{Action, Misspelling, Motion};
+        let mut e = editor("fn a() {\n    one();\n    two();\n}\n// teh end\n");
+        e.view_height = 4;
+        e.apply(Action::FoldClose);
+        e.apply(Action::Move(Motion::Down));
+        e.misspellings.insert(
+            e.doc_id,
+            vec![Misspelling {
+                line: 4,
+                start_col: 3,
+                end_col: 6,
+            }],
+        );
+        let mut t = render(&e, &[], 40, 6);
+        assert_eq!(row(&t, 0).trim_end(), "   1 fn a() {  ⋯ 2 lines");
+        assert_eq!(row(&t, 1).trim_end(), "   4 }");
+        assert_eq!(row(&t, 2).trim_end(), "   5 // teh end");
+        assert!(row(&t, 3).starts_with('~'));
+        // The cursor is on `}`, the second row.
+        assert_eq!(t.get_cursor_position().unwrap(), (5, 1).into());
+        let buf = t.backend().buffer();
+        let under = |x: u16| buf[(x, 2)].modifier.contains(Modifier::UNDERLINED);
+        assert!(!under(7) && under(8) && under(10) && !under(11));
+        assert_eq!(buf[(8, 2)].underline_color, theme::SPELLING);
+        // Clicks map rows to visible lines; spell checking can be off.
+        let screen = Rect::new(0, 0, 40, 6);
+        assert_eq!(
+            hit_test(screen, &e, 6, 2),
+            Hit::Text {
+                view: 0,
+                pos: Position::new(4, 1)
+            }
+        );
+        e.spell_check = false;
+        let t = render(&e, &[], 40, 6);
+        assert!(
+            !t.backend().buffer()[(8, 2)]
+                .modifier
+                .contains(Modifier::UNDERLINED)
+        );
     }
 
     #[test]

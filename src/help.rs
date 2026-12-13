@@ -49,6 +49,23 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "Folds",
+        &[
+            ("za", "fold / unfold the { } block at the cursor"),
+            ("zc zo", "fold the block, unfold it"),
+            ("zM zR", "fold every block, unfold everything"),
+            ("click ⋯", "unfold (j k step over a fold; dd deletes it)"),
+        ],
+    ),
+    (
+        "Spelling (comments, Markdown)",
+        &[
+            ("]s [s", "next / previous misspelled word"),
+            ("z=", "suggestions; a digit picks one"),
+            ("zg", "add the word to ~/.config/rim/words.txt"),
+        ],
+    ),
+    (
         "Visual",
         &[
             ("d x", "delete the selection"),
@@ -78,6 +95,17 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
                 "mouse",
                 "click to place cursor or open, drag selects, wheel scrolls",
             ),
+        ],
+    ),
+    (
+        "Terminal panel (bottom)",
+        &[
+            ("Alt-h", "shell: open, focus, hide (it keeps running)"),
+            ("Alt-c", "Claude: open, focus, hide (it keeps running)"),
+            ("Ctrl-↑  Ctrl-↓", "back to the text, into the panel"),
+            ("Alt-↑ Alt-↓", "taller, shorter"),
+            ("wheel", "scroll back through its output"),
+            ("other keys", "go to the program (Esc included)"),
         ],
     ),
     (
@@ -152,6 +180,15 @@ const COMMANDS: &[(&str, &str)] = &[
     (
         ":def  :refs  :actions",
         "definition, references, code actions",
+    ),
+    (
+        ":terminal  :claude",
+        "the terminal panel: shell, Claude (Alt-h, Alt-c)",
+    ),
+    (":spell", "spell checking on / off"),
+    (
+        ":spell fix  :spell add [w]",
+        "suggestions (z=), accept a word (zg)",
     ),
     (":keys [word]", "this cheat sheet, filtered by word"),
     (":todo <text>", "queue a rim dev task in rim's TODO.md"),

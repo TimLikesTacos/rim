@@ -19,9 +19,9 @@ has a sane default.
 ## Layout (cargo workspace)
 | Crate | Owns |
 |---|---|
-| `crates/rim-core` | Buffer (ropey), cursor/motions, `Editor` state, `Action`, undo, config, shared types (`Diagnostic`, `HighlightSpan`). No terminal, no subprocesses. |
+| `crates/rim-core` | Buffer (ropey), cursor/motions, `Editor` state, `Action`, undo, folds (`fold.rs`, kept on the `Buffer`), config, shared types (`Diagnostic`, `HighlightSpan`, `Misspelling`, `TermScreen`). No terminal, no subprocesses. |
 | `crates/rim-term` | Rendering with ratatui. Reads `&Editor`, never mutates it. |
-| `crates/rim-rust` | tree-sitter highlighting, `cargo check` / `clippy` / `test` results, LSP client: rust-analyzer (hover, rename) and yaml-language-server (hover, diagnostics). Later rustfmt. |
+| `crates/rim-rust` | tree-sitter highlighting, spell checking prose (`spell.rs`, bundled en_US dictionary in `dict/`), `cargo check` / `clippy` / `test` results, LSP client: rust-analyzer (hover, rename) and yaml-language-server (hover, diagnostics), rustfmt, terminal panel sessions (`terminal.rs`: PTY + vt100). |
 | `src/` (bin `rim`) | Keymap (`keymap.rs`), `:` commands (`commands.rs`), event loop (`app.rs`). Glue only. |
 
 Data flow: key → `keymap` → `Action` → `Editor::apply`. Background checks send

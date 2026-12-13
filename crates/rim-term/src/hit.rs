@@ -17,6 +17,8 @@ pub enum Hit {
     Problem(usize),
     /// The problems panel header or empty space in it.
     ProblemsPanel,
+    /// The terminal panel.
+    Terminal,
     /// The file-name header of a split.
     ViewHeader(usize),
     /// Text (or the gutter) of a split, mapped to a buffer position.
@@ -44,6 +46,9 @@ pub fn hit_test(screen: Rect, editor: &Editor, x: u16, y: u16) -> Hit {
             Hit::Sidebar
         };
     }
+    if r.terminal.is_some_and(|t| t.contains((x, y).into())) {
+        return Hit::Terminal;
+    }
     if let Some(p) = r.problems.filter(|p| p.contains((x, y).into())) {
         let rows = p.height.saturating_sub(1) as usize;
         // The panel shows the location list instead, when there is one.
@@ -70,8 +75,11 @@ pub fn hit_test(screen: Rect, editor: &Editor, x: u16, y: u16) -> Hit {
             continue;
         }
         let buf = view.buffer;
-        let line =
-            (view.scroll + (y - view.text.y) as usize).min(buf.line_count().saturating_sub(1));
+        // Rows are visible lines (a closed fold is one row).
+        let row = (y - view.text.y) as usize;
+        let mut visible = buf.folds().visible_lines(view.scroll, buf.line_count());
+        let last = buf.folds().skip_up(buf.line_count().saturating_sub(1));
+        let line = visible.nth(row).unwrap_or(last);
         let gutter = gutter_width(editor, buf);
         let vcol = (x - view.text.x).saturating_sub(gutter) as usize + view_hscroll(editor, &view);
         let tab = editor.config.editor.tab_width.max(1);

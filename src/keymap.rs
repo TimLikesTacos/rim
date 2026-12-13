@@ -21,6 +21,8 @@ pub enum Outcome {
     Actions(Vec<Action>),
     /// Enter pressed in `:` mode: run this command line.
     Submit(String),
+    /// A key for the terminal panel's program.
+    TerminalKey(KeyEvent),
 }
 
 /// Spaces inserted for Tab. Rust style is 4 spaces, so it's hardcoded.
@@ -51,6 +53,8 @@ pub const LEADER_KEYS: &[(char, &str)] = &[
     ('r', "rename symbol"),
     ('/', "search project"),
     ('a', "code actions"),
+    ('c', "Claude panel (Alt-c)"),
+    ('`', "terminal panel (Alt-h)"),
     ('t', "run tests"),
     ('w', "watch on/off"),
     ('s', "save all"),
@@ -100,6 +104,23 @@ impl Keymap {
     }
 
     pub fn handle(&mut self, mode: Mode, key: KeyEvent, command_line: &str) -> Outcome {
+        // Alt-h / Alt-c: the terminal panel (shell / Claude), from anywhere.
+        if key.modifiers == KeyModifiers::ALT && !mode.is_prompt() && mode != Mode::Find {
+            match key.code {
+                KeyCode::Char('h') => {
+                    self.reset();
+                    return Outcome::Submit("terminal".into());
+                }
+                KeyCode::Char('c') => {
+                    self.reset();
+                    return Outcome::Submit("claude".into());
+                }
+                _ => {}
+            }
+        }
+        if mode == Mode::Terminal {
+            return terminal(key);
+        }
         // Ctrl-arrows pick the active split / panel from (almost) anywhere.
         if key.modifiers.contains(KeyModifiers::CONTROL) && !mode.is_prompt() && mode != Mode::Find
         {
@@ -139,6 +160,7 @@ impl Keymap {
             Mode::Tree => self.tree(key),
             Mode::Find => find(key),
             Mode::Problems => self.problems(key),
+            Mode::Terminal => terminal(key),
             Mode::Command => prompt(key, command_line, |line| Outcome::Submit(line.to_string())),
             Mode::Search => prompt(key, command_line, |line| {
                 Outcome::Actions(vec![
@@ -221,6 +243,22 @@ impl Keymap {
                 ('[', 'e') => self.counted(PrevError),
                 (']', 'q') => self.counted(LocationNext),
                 ('[', 'q') => self.counted(LocationPrev),
+                (']', 's') => self.counted(NextMisspelling),
+                ('[', 's') => self.counted(PrevMisspelling),
+                // Folds and spelling, like vim.
+                ('z', c) if !visual && self.operator.is_none() => {
+                    self.reset();
+                    match c {
+                        'a' => one(FoldToggle),
+                        'c' => one(FoldClose),
+                        'o' => one(FoldOpen),
+                        'M' => one(FoldCloseAll),
+                        'R' => one(FoldOpenAll),
+                        '=' => Outcome::Submit("spell fix".into()),
+                        'g' => Outcome::Submit("spell add".into()),
+                        _ => Outcome::None,
+                    }
+                }
                 ('r', c) => self.counted(ReplaceChar(c)),
                 _ => {
                     self.reset();
@@ -250,7 +288,7 @@ impl Keymap {
             };
             return self.motion(m, visual);
         }
-        if matches!(c, 'g' | ']' | '[') {
+        if matches!(c, 'g' | ']' | '[') || (c == 'z' && !visual && self.operator.is_none()) {
             self.prefix = Some(c);
             return Outcome::None;
         }
@@ -408,6 +446,8 @@ impl Keymap {
             'r' => Outcome::Submit("rename".into()),
             '/' => one(CommandPrefill("search ".into())),
             'a' => Outcome::Submit("actions".into()),
+            'c' => Outcome::Submit("claude".into()),
+            '`' => Outcome::Submit("terminal".into()),
             't' => Outcome::Submit("test".into()),
             'w' => Outcome::Submit("watch".into()),
             's' => Outcome::Submit("wa".into()),
@@ -531,6 +571,17 @@ fn nav_key(code: KeyCode) -> Option<Motion> {
     })
 }
 
+/// Terminal panel: everything goes to the program except Ctrl-Up (back to
+/// the editor) and Alt-Up / Alt-Down (panel height).
+fn terminal(key: KeyEvent) -> Outcome {
+    match (key.code, key.modifiers) {
+        (KeyCode::Up, KeyModifiers::CONTROL) => one(Action::FocusDirection(Direction::Up)),
+        (KeyCode::Up, KeyModifiers::ALT) => one(Action::Resize(Direction::Up)),
+        (KeyCode::Down, KeyModifiers::ALT) => one(Action::Resize(Direction::Down)),
+        _ => Outcome::TerminalKey(key),
+    }
+}
+
 fn one(a: Action) -> Outcome {
     Outcome::Actions(vec![a])
 }
@@ -601,6 +652,32 @@ mod tests {
         assert_eq!(n("r1"), vec![ReplaceChar('1')]);
         assert_eq!(n("/"), vec![SetMode(Mode::Search)]);
         assert_eq!(n("p"), vec![PasteAfter]);
+        assert_eq!(n("]s"), vec![NextMisspelling]);
+        assert_eq!(n("[s"), vec![PrevMisspelling]);
+    }
+
+    #[test]
+    fn fold_keys() {
+        assert_eq!(n("za"), vec![FoldToggle]);
+        assert_eq!(n("zc"), vec![FoldClose]);
+        assert_eq!(n("zo"), vec![FoldOpen]);
+        assert_eq!(n("zM"), vec![FoldCloseAll]);
+        assert_eq!(n("zR"), vec![FoldOpenAll]);
+        assert_eq!(n("zx"), vec![]);
+        // `z` doesn't swallow the key after it for operators.
+        assert_eq!(n("dzj"), vec![Move(Motion::Down)]);
+        let mut km = Keymap::default();
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        km.handle(Mode::Normal, key('z'), "");
+        assert!(matches!(
+            km.handle(Mode::Normal, key('='), ""),
+            Outcome::Submit(s) if s == "spell fix"
+        ));
+        km.handle(Mode::Normal, key('z'), "");
+        assert!(matches!(
+            km.handle(Mode::Normal, key('g'), ""),
+            Outcome::Submit(s) if s == "spell add"
+        ));
     }
 
     #[test]
@@ -710,6 +787,44 @@ mod tests {
             };
             assert_eq!(a, vec![FocusDirection(Direction::Left)]);
         }
+    }
+
+    #[test]
+    fn terminal_keys() {
+        let mut km = Keymap::default();
+        let alt = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+        for mode in [Mode::Normal, Mode::Insert, Mode::Tree, Mode::Terminal] {
+            assert!(matches!(km.handle(mode, alt('h'), ""), Outcome::Submit(s) if s == "terminal"));
+            assert!(matches!(km.handle(mode, alt('c'), ""), Outcome::Submit(s) if s == "claude"));
+        }
+        // In the terminal, keys go to the program (Esc and Ctrl-arrows too)...
+        for key in [
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE),
+        ] {
+            assert!(
+                matches!(km.handle(Mode::Terminal, key, ""), Outcome::TerminalKey(k) if k == key)
+            );
+        }
+        // ...except Ctrl-Up (back to the text) and Alt-Up/Down (resize).
+        let Outcome::Actions(a) = km.handle(
+            Mode::Terminal,
+            KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL),
+            "",
+        ) else {
+            panic!()
+        };
+        assert_eq!(a, vec![FocusDirection(Direction::Up)]);
+        let Outcome::Actions(a) = km.handle(
+            Mode::Terminal,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::ALT),
+            "",
+        ) else {
+            panic!()
+        };
+        assert_eq!(a, vec![Resize(Direction::Down)]);
     }
 
     #[test]

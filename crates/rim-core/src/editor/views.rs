@@ -158,7 +158,10 @@ impl Editor {
             self.end_find();
         }
         if v == self.active_view || !self.layout.leaves().contains(&v) {
-            if matches!(self.mode, Mode::Tree | Mode::Problems | Mode::Find) {
+            if matches!(
+                self.mode,
+                Mode::Tree | Mode::Problems | Mode::Find | Mode::Terminal
+            ) {
                 self.set_mode(Mode::Normal);
             }
             return;
@@ -178,20 +181,32 @@ impl Editor {
         self.scroll = slot.scroll;
         self.clamp_cursor();
         self.refresh_view_height();
-        if matches!(self.mode, Mode::Tree | Mode::Problems | Mode::Find) {
+        if matches!(
+            self.mode,
+            Mode::Tree | Mode::Problems | Mode::Find | Mode::Terminal
+        ) {
             self.set_mode(Mode::Normal);
         }
     }
 
     /// Ctrl-arrows: move to the neighbouring view; past the left edge is the
-    /// file tree, below the bottom edge the problems panel.
+    /// file tree, below the bottom edge the problems panel, then the
+    /// terminal panel.
     pub(super) fn focus_direction(&mut self, dir: Direction) {
         match (self.mode, dir) {
-            (Mode::Tree, Direction::Right) | (Mode::Problems, Direction::Up) => {
+            (Mode::Terminal, Direction::Up) if self.problems.visible => {
+                self.set_mode(Mode::Problems);
+                return;
+            }
+            (Mode::Problems, Direction::Down) if self.terminal.visible => {
+                self.set_mode(Mode::Terminal);
+                return;
+            }
+            (Mode::Tree, Direction::Right) | (Mode::Problems | Mode::Terminal, Direction::Up) => {
                 self.set_mode(Mode::Normal);
                 return;
             }
-            (Mode::Tree | Mode::Problems, _) => return,
+            (Mode::Tree | Mode::Problems | Mode::Terminal, _) => return,
             _ => {}
         }
         let at = self.cursor_cell();
@@ -203,6 +218,9 @@ impl Editor {
             None if dir == Direction::Left && self.tree.visible => self.set_mode(Mode::Tree),
             None if dir == Direction::Down && self.problems.visible => {
                 self.set_mode(Mode::Problems)
+            }
+            None if dir == Direction::Down && self.terminal.visible => {
+                self.set_mode(Mode::Terminal)
             }
             None => {}
         }
@@ -216,7 +234,14 @@ impl Editor {
             .find(|v| v.active)
             .map(|v| v.text)
             .unwrap_or_default();
-        let row = self.cursor.line.saturating_sub(self.scroll) as u16;
+        let row = if self.cursor.line < self.scroll {
+            0
+        } else {
+            self.buffer
+                .folds()
+                .visible_count(self.scroll, self.cursor.line)
+                .saturating_sub(1) as u16
+        };
         (
             area.x + (self.cursor.col as u16).min(area.width.saturating_sub(1)),
             area.y + row.min(area.height.saturating_sub(1)),
@@ -225,14 +250,17 @@ impl Editor {
 
     /// Scroll the active view by `n` lines, keeping the cursor on screen.
     pub(super) fn scroll_view(&mut self, n: isize) {
-        let max = self.buffer.line_count().saturating_sub(1);
-        self.scroll = self.scroll.saturating_add_signed(n).min(max);
+        // By visible lines: a closed fold is one.
+        self.scroll = self.visible_step(self.scroll, n);
         let h = self.view_height.max(1);
-        let line = self
-            .cursor
-            .line
-            .clamp(self.scroll, self.scroll + h - 1)
-            .min(max);
+        let bottom = self.visible_step(self.scroll, h as isize - 1);
+        let line = if self.cursor.line < self.scroll {
+            self.scroll
+        } else if self.cursor.line > bottom {
+            bottom
+        } else {
+            self.cursor.line
+        };
         if line != self.cursor.line {
             self.cursor.line = line;
             self.cursor.col = self.desired_col;
@@ -245,7 +273,7 @@ impl Editor {
         self.commit_pending_undo();
         if !matches!(
             self.mode,
-            Mode::Normal | Mode::Tree | Mode::Problems | Mode::Find
+            Mode::Normal | Mode::Tree | Mode::Problems | Mode::Find | Mode::Terminal
         ) {
             self.set_mode(Mode::Normal);
         }
@@ -283,6 +311,11 @@ impl Editor {
                 let w = (i32::from(self.text_area.x) + delta).max(1) as u16;
                 self.tree_width = Some(w);
                 format!("tree width {w}")
+            }
+            Mode::Terminal if !horizontal => {
+                let h = (self.terminal.rows as i32 + 1 + delta).max(3) as u16;
+                self.terminal.size = Some(h);
+                format!("terminal height {h}")
             }
             Mode::Problems if !horizontal => {
                 let h = (self.problems.height as i32 + 1 + delta).max(2) as u16;

@@ -23,6 +23,8 @@ pub const CLIPPY: Color = CYAN;
 pub const NOTE: Color = BLUE;
 /// Failing tests.
 pub const TEST: Color = MAGENTA;
+/// Misspelled words (a softer blue than notes).
+pub const SPELLING: Color = Color::Rgb(0x8a, 0xa4, 0xf0);
 
 pub fn highlight(kind: HighlightKind) -> Style {
     let s = Style::default();
@@ -92,6 +94,11 @@ pub fn tilde() -> Style {
 
 pub fn selection() -> Style {
     Style::default().bg(SELECTION_BG)
+}
+
+/// The `⋯ 12 lines` marker after a closed fold's header.
+pub fn fold_marker() -> Style {
+    Style::default().fg(GRAY).bg(BAR_BG)
 }
 
 // ------------------------------------------------------------- file tree
@@ -191,6 +198,18 @@ pub fn tree_border() -> Style {
     Style::default().fg(GRAY)
 }
 
+/// Colours standing in for "default" when a terminal cell is inverted.
+pub const TERMINAL_FG: Color = FG;
+pub const TERMINAL_BG: Color = Color::Rgb(0x28, 0x2c, 0x34);
+
+/// The shown session's tab in the terminal panel header.
+pub fn terminal_tab_active() -> Style {
+    Style::default()
+        .bg(GREEN)
+        .fg(BAR_BG)
+        .add_modifier(Modifier::BOLD)
+}
+
 pub fn status_bar() -> Style {
     Style::default().bg(BAR_BG).fg(FG)
 }
@@ -201,6 +220,7 @@ pub fn status_mode(mode: Mode) -> Style {
         Mode::Insert => GREEN,
         Mode::Command | Mode::Search => YELLOW,
         Mode::Tree | Mode::Find | Mode::Problems => CYAN,
+        Mode::Terminal => GREEN,
         // Visual and any future visual-like modes.
         _ => MAGENTA,
     };

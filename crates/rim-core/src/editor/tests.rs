@@ -970,3 +970,136 @@ fn popup_scrolling_is_clamped() {
     e.apply(Action::PopupClose);
     assert!(e.popup.is_none());
 }
+
+const FOLD_SRC: &str = "fn a() {\n    one();\n    two();\n}\nfn b() {\n    three();\n}\n";
+
+fn folds(e: &Editor) -> Vec<(usize, usize)> {
+    e.buffer
+        .folds()
+        .iter()
+        .map(|f| (f.header, f.last))
+        .collect()
+}
+
+#[test]
+fn fold_toggle_and_movement() {
+    let mut e = ed(FOLD_SRC);
+    e.cursor = Position::new(1, 4);
+    e.apply(Action::FoldClose);
+    // Inside a block: it folds and the cursor goes to its header.
+    assert_eq!(folds(&e), vec![(0, 2)]);
+    assert_eq!(e.cursor.line, 0);
+    // j steps over the hidden lines to the closing brace, k back.
+    e.apply(Action::Move(Motion::Down));
+    assert_eq!(e.cursor.line, 3);
+    e.apply(Action::Move(Motion::Up));
+    assert_eq!(e.cursor.line, 0);
+    e.apply(Action::FoldToggle);
+    assert!(folds(&e).is_empty());
+    e.apply(Action::FoldToggle);
+    assert_eq!(folds(&e), vec![(0, 2)]);
+    e.apply(Action::FoldOpenAll);
+    assert!(folds(&e).is_empty());
+    e.apply(Action::FoldCloseAll);
+    assert_eq!(folds(&e), vec![(0, 2), (4, 5)]);
+    e.apply(Action::Move(Motion::FileEnd));
+    assert_eq!(e.cursor.line, 6);
+    assert_eq!(e.buffer.folds().visible_count(0, 6), 4);
+}
+
+#[test]
+fn jumping_into_a_fold_opens_it() {
+    let mut e = ed(FOLD_SRC);
+    e.apply(Action::FoldCloseAll);
+    e.apply(Action::Search("three".into()));
+    assert_eq!(e.cursor, Position::new(5, 4));
+    assert_eq!(folds(&e), vec![(0, 2)]);
+}
+
+#[test]
+fn edits_keep_or_open_folds() {
+    let mut e = ed(FOLD_SRC);
+    e.apply(Action::FoldCloseAll);
+    // A new line above moves the folds down.
+    e.apply(Action::OpenLineAbove);
+    e.apply(Action::SetMode(Mode::Normal));
+    assert_eq!(folds(&e), vec![(1, 3), (5, 6)]);
+    // Editing the header keeps its fold; deleting its brace opens it.
+    e.cursor = Position::new(1, 3);
+    e.apply(Action::DeleteForward);
+    assert_eq!(text(&e).lines().nth(1), Some("fn () {"));
+    assert_eq!(folds(&e), vec![(1, 3), (5, 6)]);
+    e.cursor = Position::new(1, 6);
+    e.apply(Action::DeleteForward);
+    assert_eq!(folds(&e), vec![(5, 6)]);
+    // Undo brings the brace back; the fold stays open.
+    e.apply(Action::Undo);
+    assert_eq!(folds(&e), vec![(5, 6)]);
+}
+
+#[test]
+fn dd_on_a_fold_takes_the_block() {
+    let mut e = ed(FOLD_SRC);
+    e.apply(Action::FoldCloseAll);
+    e.apply(Action::DeleteLine);
+    assert_eq!(text(&e), "fn b() {\n    three();\n}");
+    assert_eq!(folds(&e), vec![(0, 1)]);
+    // A count counts folds as one line each.
+    let mut e = ed(&format!("x\n{FOLD_SRC}"));
+    e.apply(Action::FoldCloseAll);
+    e.apply(rep(2, Action::YankLine));
+    assert_eq!(
+        e.register.unwrap().text,
+        "x\nfn a() {\n    one();\n    two();\n}\n"
+    );
+}
+
+#[test]
+fn scrolling_counts_folded_rows() {
+    let src: String = (0..30)
+        .map(|i| format!("fn f{i}() {{\n    a();\n    b();\n}}\n"))
+        .collect();
+    let mut e = ed(&src);
+    e.view_height = 10;
+    e.apply(Action::FoldCloseAll);
+    // Every function is 2 rows now; 10 rows show 5 functions.
+    e.apply(rep(9, Action::Move(Motion::Down)));
+    assert_eq!(e.cursor.line, 19);
+    assert_eq!(e.scroll, 0);
+    e.apply(Action::Move(Motion::Down));
+    assert_eq!(e.cursor.line, 20);
+    assert_eq!(e.scroll, 3);
+}
+
+#[test]
+fn misspelling_navigation_and_fix() {
+    use crate::highlight::Misspelling;
+    let mut e = ed("// teh cat\n// a dgo\n");
+    let m = |line, start_col, end_col| Misspelling {
+        line,
+        start_col,
+        end_col,
+    };
+    e.misspellings
+        .insert(e.doc_id, vec![m(0, 3, 6), m(1, 5, 8)]);
+    e.apply(Action::NextMisspelling);
+    assert_eq!(e.cursor, Position::new(0, 3));
+    assert_eq!(
+        e.misspelling_at_cursor(),
+        Some((Position::new(0, 3), Position::new(0, 6), "teh".into()))
+    );
+    e.apply(Action::NextMisspelling);
+    assert_eq!(e.cursor, Position::new(1, 5));
+    e.apply(Action::NextMisspelling);
+    assert_eq!(e.cursor, Position::new(0, 3));
+    e.apply(Action::PrevMisspelling);
+    assert_eq!(e.cursor, Position::new(1, 5));
+    e.apply(Action::ReplaceText {
+        start: Position::new(1, 5),
+        end: Position::new(1, 8),
+        text: "dog".into(),
+    });
+    assert_eq!(text(&e), "// teh cat\n// a dog");
+    e.apply(Action::Undo);
+    assert_eq!(text(&e), "// teh cat\n// a dgo");
+}
