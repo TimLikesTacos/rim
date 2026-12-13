@@ -21,6 +21,10 @@ pub enum Command {
     Rename(Option<String>),
     /// Queue a rim dev note in rim's TODO.md (`None`: show the count).
     Todo(Option<String>),
+    /// Format the current file with rustfmt (without saving).
+    Fmt,
+    /// Search the project for literal text (smart-case).
+    Search(String),
 }
 
 pub fn parse(input: &str) -> Result<Vec<Command>, String> {
@@ -67,6 +71,11 @@ pub fn parse(input: &str) -> Result<Vec<Command>, String> {
             arg.filter(|a| !a.is_empty()).map(String::from),
         )],
         "problems" => vec![Edit(Action::ToggleProblems)],
+        "fmt" => vec![Command::Fmt],
+        "search" => match arg.filter(|a| !a.is_empty()) {
+            Some(q) => vec![Command::Search(q.to_string())],
+            None => return Err("usage: :search <text>".into()),
+        },
         other => return Err(format!("unknown command: {other}")),
     })
 }
@@ -84,5 +93,11 @@ mod tests {
             vec![Command::Edit(Action::SaveAs("foo.rs".into()))]
         );
         assert!(parse("nope").is_err());
+        assert_eq!(parse("fmt").unwrap(), vec![Command::Fmt]);
+        assert_eq!(
+            parse("search  foo bar ").unwrap(),
+            vec![Command::Search("foo bar".into())]
+        );
+        assert!(parse("search").is_err());
     }
 }

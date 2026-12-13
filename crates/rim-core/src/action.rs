@@ -186,4 +186,21 @@ pub enum Action {
     ApplyEdits(Vec<crate::textedit::FileEdit>),
     /// Make this the active location list (search results, references).
     ShowLocations(crate::location::LocationList),
+
+    // --- search / locations (and rustfmt) ---
+    /// `]q`: jump to the next location of the active list (wrapping); the
+    /// first press goes to the selected one if the cursor isn't on it.
+    LocationNext,
+    /// `[q`: like `LocationNext`, backwards.
+    LocationPrev,
+    /// Esc in the bottom panel: drop the active location list (the panel
+    /// shows problems again). With no list, back to the text.
+    CloseLocations,
+    /// Replace an open file's text with its formatted version (rustfmt
+    /// output: whole-file content, final line ending included). Only the
+    /// changed lines are touched; one undo step; a no-op if unchanged.
+    Formatted {
+        path: std::path::PathBuf,
+        text: String,
+    },
 }

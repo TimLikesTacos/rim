@@ -12,6 +12,7 @@ use ratatui::crossterm::event::{
 };
 use rim_core::{Action, DiagnosticSource, Editor, Mode, Popup, PopupKind, Severity};
 use rim_rust::lsp::{self, LspEvent, Server};
+use rim_rust::search::SearchResult;
 use rim_rust::{CheckKind, CheckResult, Highlighter};
 use rim_term::Hit;
 
@@ -45,11 +46,17 @@ pub struct App {
     /// When the git branch was last read (it's re-read every couple of
     /// seconds, so switching branches elsewhere shows up).
     branch_read: Option<Instant>,
+    /// Project searches (`:search`) report back here.
+    search_tx: Sender<SearchResult>,
+    search_rx: Receiver<SearchResult>,
+    /// Id of the latest search; results of older ones are dropped.
+    search_id: u64,
 }
 
 impl App {
     pub fn new(editor: Editor, project_root: Option<PathBuf>) -> Self {
         let (check_tx, check_rx) = mpsc::channel();
+        let (search_tx, search_rx) = mpsc::channel();
         Self {
             editor,
             keymap: Keymap::default(),
@@ -64,6 +71,9 @@ impl App {
             lsps: HashMap::new(),
             lsp_busy: HashSet::new(),
             branch_read: None,
+            search_tx,
+            search_rx,
+            search_id: 0,
         }
     }
 
@@ -102,6 +112,7 @@ impl App {
             while let Ok(result) = self.check_rx.try_recv() {
                 self.on_check_result(result);
             }
+            self.poll_search();
             self.poll_watch();
             self.poll_lsp();
             self.refresh_branch();
@@ -246,7 +257,11 @@ impl App {
         match cmd {
             Command::Edit(action) => {
                 let is_save = matches!(action, Action::Save | Action::SaveAs(_) | Action::SaveAll);
-                self.editor.apply(action);
+                if is_save {
+                    self.save_formatted(action);
+                } else {
+                    self.editor.apply(action);
+                }
                 // In watch mode the watcher sees the save and runs everything.
                 if is_save
                     && !self.editor.watching
@@ -271,6 +286,8 @@ impl App {
                 None => self.editor.error("no symbol under the cursor"),
             },
             Command::Rename(Some(name)) => self.rename(&name),
+            Command::Fmt => self.fmt_command(),
+            Command::Search(query) => self.start_search(query),
             Command::Todo(None) => {
                 let n = crate::todo::open_count();
                 self.editor
@@ -280,6 +297,130 @@ impl App {
                 Ok(n) => self.editor.info(format!("todo queued ({n} open)")),
                 Err(e) => self.editor.error(format!("todo: {e}")),
             },
+        }
+    }
+
+    /// Run a save action, formatting `.rs` files with rustfmt first
+    /// (`[rust] format_on_save`). If rustfmt fails, the file is saved anyway.
+    fn save_formatted(&mut self, action: Action) {
+        if !self.editor.config.rust.format_on_save {
+            return self.editor.apply(action);
+        }
+        let is_rs = |p: &std::path::Path| p.extension().is_some_and(|e| e == "rs");
+        let mut failed = None;
+        match &action {
+            Action::Save => {
+                let path = self.editor.buffer.path().filter(|p| is_rs(p));
+                if let Some(p) = path.map(PathBuf::from) {
+                    failed = self.format_file(&p).err();
+                }
+                self.editor.apply(action);
+            }
+            // Save under the new name first, so the formatter sees where the
+            // file lives (and a scratch buffer gets a path); then format and
+            // save again if that changed anything.
+            Action::SaveAs(p) if is_rs(p) => {
+                self.editor.apply(action);
+                if self.editor.buffer.is_dirty() {
+                    return; // the save failed and said why
+                }
+                if let Some(p) = self.editor.buffer.path().map(PathBuf::from) {
+                    failed = self.format_file(&p).err();
+                    if self.editor.buffer.is_dirty() {
+                        self.editor.apply(Action::Save);
+                    }
+                }
+            }
+            Action::SaveAll => {
+                let dirty: Vec<PathBuf> = self
+                    .editor
+                    .buffers()
+                    .filter(|b| b.is_dirty())
+                    .filter_map(|b| b.path())
+                    .filter(|p| is_rs(p))
+                    .map(PathBuf::from)
+                    .collect();
+                for p in dirty {
+                    if let Err(e) = self.format_file(&p) {
+                        let name = p.file_name().unwrap_or_default().to_string_lossy();
+                        failed.get_or_insert(format!("{name}: {e}"));
+                    }
+                }
+                self.editor.apply(action);
+            }
+            _ => self.editor.apply(action),
+        }
+        let saved = self
+            .editor
+            .message
+            .as_ref()
+            .is_some_and(|m| m.kind == rim_core::MessageKind::Info);
+        if let Some(why) = failed.filter(|_| saved) {
+            self.editor
+                .error(format!("not formatted: {why} (saved anyway)"));
+        }
+    }
+
+    /// Run rustfmt on the open file at `path` and apply the result (one
+    /// undo step, only if it changed).
+    fn format_file(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let Some(buf) = self.editor.buffers().find(|b| b.path() == Some(path)) else {
+            return Ok(());
+        };
+        let mut text = buf.text().to_string();
+        if !text.is_empty() {
+            text.push_str(buf.line_ending());
+        }
+        let formatted = rim_rust::fmt::format(&text, path)?;
+        self.editor.apply(Action::Formatted {
+            path: path.to_path_buf(),
+            text: formatted,
+        });
+        Ok(())
+    }
+
+    /// `:fmt`: format the current file without saving.
+    fn fmt_command(&mut self) {
+        let Some(path) = self.editor.buffer.path().map(PathBuf::from) else {
+            return self.editor.error(":fmt needs a saved .rs file");
+        };
+        if path.extension().is_none_or(|e| e != "rs") {
+            return self.editor.error(":fmt works in .rs files");
+        }
+        let before = self.editor.buffer.version();
+        match self.format_file(&path) {
+            Ok(()) if self.editor.buffer.version() == before => {
+                self.editor.info("already formatted")
+            }
+            Ok(()) => self.editor.info("formatted"),
+            Err(e) => self.editor.error(format!("not formatted: {e}")),
+        }
+    }
+
+    /// `:search <text>`: search the project in the background; the results
+    /// become the active location list.
+    fn start_search(&mut self, query: String) {
+        self.search_id += 1;
+        let open: Vec<(PathBuf, String)> = self
+            .editor
+            .buffers()
+            .filter_map(|b| Some((b.path()?.to_path_buf(), b.text().to_string())))
+            .collect();
+        self.editor.info(format!("searching for {query}…"));
+        rim_rust::search::spawn_search(
+            self.search_id,
+            self.editor.tree.root.clone(),
+            query,
+            open,
+            self.search_tx.clone(),
+        );
+    }
+
+    fn poll_search(&mut self) {
+        while let Ok(r) = self.search_rx.try_recv() {
+            if r.id == self.search_id {
+                self.editor.apply(Action::ShowLocations(r.list));
+            }
         }
     }
 
@@ -628,4 +769,92 @@ fn leader_popup() -> Popup {
 enum Lsp {
     Running(lsp::Client),
     Failed(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rim_core::{Buffer, Config};
+
+    fn app_with(files: &[(&str, &str)]) -> (App, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("rim-app-fmt-{}-{}", files[0].0, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let mut config = Config::default();
+        config.rust.check_on_save = false;
+        let editor = Editor::new(Buffer::open(&dir.join(files[0].0)).unwrap(), config);
+        (App::new(editor, None), dir)
+    }
+
+    #[test]
+    fn save_formats_rust_files() {
+        let (mut app, dir) = app_with(&[("a.rs", "fn a(){}\n"), ("b.rs", " fn b(){}\n")]);
+        app.run_command(Command::Edit(Action::Save));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.rs")).unwrap(),
+            "fn a() {}\n"
+        );
+
+        // :wa formats background files too.
+        app.editor.apply(Action::OpenFile(dir.join("b.rs")));
+        app.editor.apply(Action::DeleteForward);
+        app.editor.apply(Action::OpenFile(dir.join("a.rs")));
+        app.run_command(Command::Edit(Action::SaveAll));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("b.rs")).unwrap(),
+            "fn b() {}\n"
+        );
+    }
+
+    #[test]
+    fn syntax_error_saves_unformatted() {
+        let (mut app, dir) = app_with(&[("c.rs", "fn c(){\n")]);
+        app.editor.apply(Action::DeleteForward);
+        app.run_command(Command::Edit(Action::Save));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("c.rs")).unwrap(),
+            "n c(){\n"
+        );
+        assert!(!app.editor.buffer.is_dirty());
+        let msg = app.editor.message.clone().unwrap();
+        assert_eq!(msg.kind, rim_core::MessageKind::Error);
+        assert!(
+            msg.text.starts_with("not formatted: syntax error: "),
+            "{}",
+            msg.text
+        );
+    }
+
+    #[test]
+    fn format_on_save_off_and_fmt_command() {
+        let (mut app, dir) = app_with(&[("d.rs", "fn d(){}\n"), ("d.txt", "fn d(){}\n")]);
+        app.editor.config.rust.format_on_save = false;
+        app.run_command(Command::Edit(Action::Save));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("d.rs")).unwrap(),
+            "fn d(){}\n"
+        );
+        app.run_command(Command::Fmt);
+        assert_eq!(app.editor.buffer.text().to_string(), "fn d() {}");
+        assert!(app.editor.buffer.is_dirty());
+        app.run_command(Command::Fmt);
+        assert_eq!(
+            app.editor.message.as_ref().unwrap().text,
+            "already formatted"
+        );
+
+        // Other files are saved as they are.
+        app.editor.config.rust.format_on_save = true;
+        app.editor.apply(Action::OpenFile(dir.join("d.txt")));
+        app.editor.apply(Action::Undo);
+        app.run_command(Command::Edit(Action::Save));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("d.txt")).unwrap(),
+            "fn d(){}\n"
+        );
+    }
 }

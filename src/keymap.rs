@@ -46,6 +46,7 @@ pub const LEADER_KEYS: &[(char, &str)] = &[
     ('e', "file tree"),
     ('p', "problems"),
     ('r', "rename symbol"),
+    ('/', "search project"),
     ('t', "run tests"),
     ('w', "watch on/off"),
     ('s', "save all"),
@@ -162,6 +163,8 @@ impl Keymap {
                 ('[', 'd') => self.counted(PrevDiagnostic),
                 (']', 'e') => self.counted(NextError),
                 ('[', 'e') => self.counted(PrevError),
+                (']', 'q') => self.counted(LocationNext),
+                ('[', 'q') => self.counted(LocationPrev),
                 ('r', c) => self.counted(ReplaceChar(c)),
                 _ => {
                     self.reset();
@@ -300,6 +303,7 @@ impl Keymap {
     }
 
     /// Problems panel: j/k move, Enter/l jump, q close, Esc/Ctrl-l back.
+    /// While it shows a location list, q / Esc close the list first.
     fn problems(&mut self, key: KeyEvent) -> Outcome {
         use Action::*;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -312,7 +316,7 @@ impl Keymap {
             KeyCode::Char('d') if ctrl => ProblemsMove(5),
             KeyCode::Char('u') if ctrl => ProblemsMove(-5),
             _ if ctrl => return Outcome::None,
-            KeyCode::Esc => SetMode(Mode::Normal),
+            KeyCode::Esc => CloseLocations,
             KeyCode::Char('j') | KeyCode::Down => ProblemsMove(1),
             KeyCode::Char('k') | KeyCode::Up => ProblemsMove(-1),
             KeyCode::Char('l') | KeyCode::Enter => ProblemsOpen,
@@ -346,6 +350,7 @@ impl Keymap {
             'e' => one(ToggleTree),
             'p' => one(ToggleProblems),
             'r' => Outcome::Submit("rename".into()),
+            '/' => one(CommandPrefill("search ".into())),
             't' => Outcome::Submit("test".into()),
             'w' => Outcome::Submit("watch".into()),
             's' => Outcome::Submit("wa".into()),
@@ -529,6 +534,9 @@ mod tests {
         assert_eq!(n("]d"), vec![NextDiagnostic]);
         assert_eq!(n("[d"), vec![PrevDiagnostic]);
         assert_eq!(n("]e"), vec![NextError]);
+        assert_eq!(n("]q"), vec![LocationNext]);
+        assert_eq!(n("2[q"), vec![Repeat(2, Box::new(LocationPrev))]);
+        assert_eq!(n(" /"), vec![CommandPrefill("search ".into())]);
         assert_eq!(n("rx"), vec![ReplaceChar('x')]);
         assert_eq!(n("3r "), vec![Repeat(3, Box::new(ReplaceChar(' ')))]);
         assert_eq!(n("r1"), vec![ReplaceChar('1')]);

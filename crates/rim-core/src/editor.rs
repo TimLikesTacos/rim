@@ -8,6 +8,8 @@ use crate::layout::{Area, Layout};
 use crate::mode::Mode;
 use crate::tree::FileTree;
 
+mod format;
+mod locations;
 mod views;
 use views::RESIZE_HINT;
 pub use views::ViewInfo;
@@ -202,6 +204,8 @@ pub struct Editor {
     pub problems_size: Option<u16>,
     /// The active location list (search results, references), if any.
     pub locations: Option<crate::location::LocationList>,
+    /// First visible row of the location list in the bottom panel.
+    pub locations_scroll: usize,
 }
 
 impl Editor {
@@ -249,6 +253,7 @@ impl Editor {
             tree_width: None,
             problems_size: None,
             locations: None,
+            locations_scroll: 0,
         }
     }
 
@@ -315,6 +320,23 @@ impl Editor {
         match action {
             Action::Move(m) => self.move_cursor(m),
             Action::SetMode(m) => self.set_mode(m),
+
+            // Search / locations: while a location list is active, the
+            // bottom panel shows it and the panel's keys act on it.
+            Action::ProblemsMove(n) if self.locations.is_some() => self.locations_move(n),
+            Action::ProblemsFirst if self.locations.is_some() => self.locations_select(0),
+            Action::ProblemsLast if self.locations.is_some() => self.locations_select(usize::MAX),
+            Action::ProblemsSelect(i) if self.locations.is_some() => self.locations_select(i),
+            Action::ProblemsOpen if self.locations.is_some() => self.open_selected_location(),
+            // q (or Ctrl-e) in the panel closes the list before the panel.
+            Action::ToggleProblems if self.locations.is_some() && self.mode == Mode::Problems => {
+                self.close_locations()
+            }
+            Action::CloseLocations if self.locations.is_some() => self.close_locations(),
+            Action::CloseLocations => self.set_mode(Mode::Normal),
+            Action::LocationNext => self.location_step(true),
+            Action::LocationPrev => self.location_step(false),
+            Action::Formatted { path, text } => self.apply_formatted(&path, &text),
 
             Action::InsertChar(c) => self.insert_char(c),
             Action::InsertNewline => self.insert_newline(),
@@ -449,10 +471,7 @@ impl Editor {
                 self.problems.selected = i.min(self.diagnostics.len().saturating_sub(1));
             }
             Action::ApplyEdits(files) => self.apply_file_edits(files),
-            Action::ShowLocations(list) => {
-                self.info(format!("{}: {} result(s)", list.title, list.items.len()));
-                self.locations = Some(list);
-            }
+            Action::ShowLocations(list) => self.show_locations(list),
             Action::CommandPrefill(text) => {
                 self.set_mode(Mode::Command);
                 self.command_line = text;
@@ -1401,6 +1420,7 @@ impl Editor {
     pub fn scroll_to_cursor(&mut self) {
         self.tree.scroll_to_selected(self.sidebar_height);
         self.problems.clamp(self.diagnostics.len());
+        self.clamp_locations_scroll();
         if let Some(f) = &mut self.tree.finder {
             // One row of the sidebar is the query line.
             f.scroll_to_selected(self.sidebar_height.saturating_sub(1));
@@ -1456,7 +1476,10 @@ fn is_history(action: &Action) -> bool {
         | Action::PrevError
         | Action::ResizeStart
         | Action::Resize(_)
-        | Action::ShowLocations(_) => true,
+        | Action::ShowLocations(_)
+        | Action::LocationNext
+        | Action::LocationPrev
+        | Action::CloseLocations => true,
         Action::Repeat(_, inner) => is_history(inner),
         _ => false,
     }

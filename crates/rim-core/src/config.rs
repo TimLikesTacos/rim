@@ -37,6 +37,8 @@ impl Default for EditorConfig {
 pub struct RustConfig {
     /// Run `cargo check` (and clippy, if enabled) every time a file is saved.
     pub check_on_save: bool,
+    /// Format `.rs` files with rustfmt before saving them.
+    pub format_on_save: bool,
     pub compiler: CompilerConfig,
     pub clippy: ClippyConfig,
 }
@@ -45,6 +47,7 @@ impl Default for RustConfig {
     fn default() -> Self {
         Self {
             check_on_save: true,
+            format_on_save: true,
             compiler: CompilerConfig::default(),
             clippy: ClippyConfig::default(),
         }
@@ -141,6 +144,13 @@ mod tests {
         assert!(!c.rust.clippy.enabled);
         assert_eq!(c.rust.compiler.ignore, vec!["dead_code"]);
         assert!(c.rust.check_on_save);
+    }
+
+    #[test]
+    fn format_on_save() {
+        assert!(Config::parse("").unwrap().rust.format_on_save);
+        let c = Config::parse("[rust]\nformat_on_save = false").unwrap();
+        assert!(!c.rust.format_on_save);
     }
 
     #[test]
