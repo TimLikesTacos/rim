@@ -6,7 +6,6 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
@@ -28,6 +27,13 @@ use crate::watch::Watcher;
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
 /// How long to wait for input before polling background work again.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long a file must stay unchanged before its type hints are asked for.
+const INLAY_DELAY: Duration = Duration::from_millis(250);
+/// Extra wait before asking again when the server failed to answer.
+const INLAY_RETRY: Duration = Duration::from_secs(1);
+/// How long `z`, `g`, `]` or `[` waits for its second key before the
+/// choices pop up. Short enough to help, long enough not to flash on `gg`.
+const PREFIX_HINT_DELAY: Duration = Duration::from_millis(500);
 /// Shorter while the terminal panel shows, so its output appears promptly.
 const TERMINAL_POLL_INTERVAL: Duration = Duration::from_millis(8);
 /// Redraw this often while a spinner turns (it moves every 100ms).
@@ -50,10 +56,21 @@ pub struct App {
     changed_at: Option<Instant>,
     /// Run the tests once the current `cargo check` comes back clean.
     test_after_check: bool,
+    /// Checks asked for while the same kind was already running: they run
+    /// again when it finishes, so results never lag behind the last save.
+    rerun: Vec<CheckKind>,
     /// Language servers, started when a file of theirs is first shown.
     lsps: HashMap<Server, Lsp>,
     /// Servers currently starting or indexing.
     lsp_busy: HashSet<Server>,
+    /// Per file: the buffer version last seen while waiting to ask for type
+    /// hints, and from when to count [`INLAY_DELAY`].
+    inlay_wait: HashMap<PathBuf, (u64, Instant)>,
+    /// Buffer version and cursor when completion last looked (insert mode
+    /// only), to tell typing from moving around.
+    completion_seen: Option<(u64, rim_core::Position)>,
+    /// Buffer version the last completion request was sent for.
+    completion_asked: Option<u64>,
     /// When the git branch was last read (it's re-read every couple of
     /// seconds, so switching branches elsewhere shows up).
     branch_read: Option<Instant>,
@@ -74,6 +91,9 @@ pub struct App {
     terminals: HashMap<TerminalKind, Terminal>,
     /// Screen size at the last draw (for sizing new terminal sessions).
     screen: ratatui::layout::Rect,
+    /// A prefix key waiting for its second key, and since when (for the
+    /// hint popup, see [`App::poll_prefix_hint`]).
+    prefix_hint: Option<(char, Instant)>,
 }
 
 /// Suggestions for one misspelled word, picked by digit.
@@ -99,8 +119,12 @@ impl App {
             watcher: None,
             changed_at: None,
             test_after_check: false,
+            rerun: Vec::new(),
             lsps: HashMap::new(),
             lsp_busy: HashSet::new(),
+            inlay_wait: HashMap::new(),
+            completion_seen: None,
+            completion_asked: None,
             branch_read: None,
             search_tx,
             search_rx,
@@ -111,10 +135,11 @@ impl App {
             spell_menu: None,
             terminals: HashMap::new(),
             screen: ratatui::layout::Rect::new(0, 0, 80, 24),
+            prefix_hint: None,
         }
     }
 
-    pub fn run(mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+    pub fn run(mut self, terminal: &mut rim_term::Term) -> Result<()> {
         let mut last_mode = None;
         let mut dirty = true;
         let mut last_draw = Instant::now();
@@ -138,9 +163,11 @@ impl App {
             dirty |= self.changed(Self::poll_search);
             dirty |= self.poll_watch();
             dirty |= self.changed(Self::poll_lsp);
+            self.poll_completion();
             dirty |= self.refresh_branch();
             dirty |= self.poll_speller();
             dirty |= self.poll_terminals();
+            dirty |= self.poll_prefix_hint();
 
             // Short timeout so background results show promptly; drawing
             // (the expensive part) only happens when something changed.
@@ -156,7 +183,7 @@ impl App {
     }
 
     /// Lay out, re-highlight and draw one frame.
-    fn draw(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+    fn draw(&mut self, terminal: &mut rim_term::Term) -> Result<()> {
         let size = terminal.size()?;
         let screen = ratatui::layout::Rect::new(0, 0, size.width, size.height);
         self.screen = screen;
@@ -191,10 +218,11 @@ impl App {
     }
 
     /// Handle one terminal event; whether it may have changed the screen.
-    fn on_event(&mut self, ev: Event, terminal: &mut DefaultTerminal) -> Result<bool> {
+    fn on_event(&mut self, ev: Event, terminal: &mut rim_term::Term) -> Result<bool> {
         match ev {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
-                if self.code_action_key(key) || self.spell_menu_key(key) {
+                if self.completion_key(key) || self.code_action_key(key) || self.spell_menu_key(key)
+                {
                     return Ok(true);
                 }
                 let popup_keys = self
@@ -217,6 +245,11 @@ impl App {
                 if self.keymap.leader_pending() {
                     self.editor.popup = Some(leader_popup());
                 }
+                self.prefix_hint = self
+                    .keymap
+                    .prefix_pending()
+                    .filter(|_| self.editor.mode == Mode::Normal)
+                    .map(|c| (c, Instant::now()));
             }
             // Mouse capture reports every movement; those change nothing.
             Event::Mouse(m) if m.kind == MouseEventKind::Moved => return Ok(false),
@@ -230,6 +263,23 @@ impl App {
             _ => {}
         }
         Ok(true)
+    }
+
+    /// A prefix key (`z`, `g`, ...) has waited [`PREFIX_HINT_DELAY`] for its
+    /// second key: list the choices. Whether it opened the popup.
+    fn poll_prefix_hint(&mut self) -> bool {
+        let Some((c, since)) = self.prefix_hint else {
+            return false;
+        };
+        if since.elapsed() < PREFIX_HINT_DELAY {
+            return false;
+        }
+        self.prefix_hint = None;
+        if self.editor.popup.is_some() {
+            return false;
+        }
+        self.editor.popup = prefix_popup(c);
+        self.editor.popup.is_some()
     }
 
     /// Run `poll` and say whether it changed anything drawn, for polls that
@@ -251,10 +301,12 @@ impl App {
         e.popup.hash(&mut h);
         e.diagnostics.hash(&mut h);
         e.lsp_busy.hash(&mut h);
+        e.completion.hash(&mut h);
         e.cursor.hash(&mut h);
         e.buffer.version().hash(&mut h);
         for v in e.views() {
             v.buffer.version().hash(&mut h);
+            v.buffer.inlays().version().hash(&mut h);
         }
         h.finish()
     }
@@ -423,7 +475,11 @@ impl App {
                 }
             }
             Outcome::Submit(line) => {
-                self.editor.apply(Action::SetMode(Mode::Normal));
+                let back = match self.editor.mode {
+                    Mode::Command => self.editor.command_return,
+                    _ => Mode::Normal,
+                };
+                self.editor.apply(Action::SetMode(back));
                 match commands::parse(&line) {
                     Ok(cmds) => {
                         for c in cmds {
@@ -470,6 +526,10 @@ impl App {
             },
             Command::Rename(Some(name)) => self.rename(&name),
             Command::Fmt => self.fmt_command(),
+            Command::NewPath(p) => crate::files::new_path(&mut self.editor, &p),
+            Command::MovePath(a, b) => crate::files::move_path(&mut self.editor, &a, &b),
+            Command::CopyPath(a, b) => crate::files::copy_path(&mut self.editor, &a, &b),
+            Command::RemovePath(p) => crate::files::remove_path(&mut self.editor, &p),
             Command::Keys(filter) => match crate::help::cheat_sheet(filter.as_deref()) {
                 Some(p) => self.editor.popup = Some(p),
                 None => self.editor.error(format!(
@@ -581,7 +641,33 @@ impl App {
         if !text.is_empty() {
             text.push_str(buf.line_ending());
         }
-        let formatted = rim_rust::fmt::format(&text, path)?;
+        // A syntax error shows in the gutter at once, without waiting for
+        // cargo; it goes away the next time the file formats.
+        self.editor
+            .diagnostics
+            .retain(|d| !(d.source == DiagnosticSource::Rustfmt && d.path == path));
+        let formatted = match rim_rust::fmt::format(&text, path) {
+            Ok(text) => text,
+            Err(e) => {
+                if let Some(at) = e.at {
+                    let message = e
+                        .message
+                        .strip_prefix("syntax error: ")
+                        .unwrap_or(&e.message);
+                    self.editor.diagnostics.push(rim_core::Diagnostic {
+                        path: path.to_path_buf(),
+                        start: at,
+                        end: rim_core::Position::new(at.line, at.col + 1),
+                        severity: Severity::Error,
+                        source: DiagnosticSource::Rustfmt,
+                        code: None,
+                        message: message.to_string(),
+                        detail: None,
+                    });
+                }
+                return Err(e.message);
+            }
+        };
         self.editor.apply(Action::Formatted {
             path: path.to_path_buf(),
             text: formatted,
@@ -695,18 +781,20 @@ impl App {
     /// Keep each server's copy of the visible files current and handle
     /// whatever the servers sent back.
     fn poll_lsp(&mut self) {
-        let visible: Vec<(Server, PathBuf, u64, _)> = self
+        let visible: Vec<(Server, PathBuf, u64, _, bool)> = self
             .editor
             .views()
             .into_iter()
             .filter_map(|v| {
                 let path = v.buffer.path()?;
                 let server = lsp::Server::for_path(path)?;
+                let hints_current = v.buffer.inlays().version() == Some(v.buffer.version());
                 Some((
                     server,
                     path.to_path_buf(),
                     v.buffer.version(),
                     v.buffer.text().clone(),
+                    hints_current,
                 ))
             })
             .collect();
@@ -718,9 +806,31 @@ impl App {
                 continue;
             };
             let mut failed = None;
-            for (_, path, version, text) in visible.iter().filter(|v| v.0 == server) {
+            for (_, path, version, text, hints_current) in visible.iter().filter(|v| v.0 == server)
+            {
                 if let Err(e) = client.sync(path, *version, text) {
                     failed = Some(e.to_string());
+                }
+                let want_hints = server == Server::RustAnalyzer
+                    && self.editor.inlay_hints
+                    && !hints_current
+                    && client.is_ready()
+                    && !client.inlay_hints_pending(path);
+                if want_hints && failed.is_none() {
+                    // Once the text has stayed the same for a moment.
+                    let now = Instant::now();
+                    let wait = self
+                        .inlay_wait
+                        .entry(path.clone())
+                        .or_insert((*version, now));
+                    if wait.0 != *version {
+                        *wait = (*version, now);
+                    } else if wait.1.elapsed() >= INLAY_DELAY {
+                        wait.1 = now;
+                        if let Err(e) = client.inlay_hints(path, *version) {
+                            failed = Some(e.to_string());
+                        }
+                    }
                 }
             }
             let events = client.poll();
@@ -765,6 +875,54 @@ impl App {
             }
             LspEvent::Busy(false) => {
                 self.lsp_busy.remove(&server);
+                // Done loading: hints asked for meanwhile may be incomplete.
+                if server == Server::RustAnalyzer {
+                    self.editor.invalidate_inlays();
+                }
+            }
+            LspEvent::InlayHints {
+                path,
+                version,
+                hints: Some(hints),
+            } => {
+                self.inlay_wait.remove(&path);
+                self.editor.set_inlays(&path, hints, version);
+            }
+            LspEvent::InlayHints {
+                path, hints: None, ..
+            } => {
+                if let Some(wait) = self.inlay_wait.get_mut(&path) {
+                    wait.1 = Instant::now() + INLAY_RETRY;
+                }
+            }
+            LspEvent::InlayHintsStale => self.editor.invalidate_inlays(),
+            LspEvent::CompletionEdits { path, edits } => {
+                // Only into the file it was for, and only above the cursor
+                // (a `use` line), so typing since then can't be in the way.
+                let here = self.editor.buffer.path() == Some(path.as_path());
+                let above = edits.iter().all(|e| e.end.line < self.editor.cursor.line);
+                if here && above {
+                    self.editor.apply(Action::CompletionEdits(edits));
+                }
+            }
+            LspEvent::Completions {
+                path,
+                start,
+                items,
+                incomplete,
+            } => {
+                let current = self.editor.buffer.path() == Some(path.as_path());
+                let version = self.editor.buffer.version();
+                let dismissed = self.editor.completion_quiet == Some(version);
+                if current && !dismissed {
+                    self.editor.show_completions(start, items, incomplete);
+                    // Typed on while waiting, and the server held some back:
+                    // ask again for what's typed now.
+                    let open = self.editor.completion.is_some();
+                    if open && incomplete && self.completion_asked != Some(version) {
+                        self.request_completion(&path);
+                    }
+                }
             }
             LspEvent::Exited => self.lsp_died(server, format!("{} stopped", server.name())),
             LspEvent::Definition(locations) => self.on_definition(locations),
@@ -933,6 +1091,110 @@ impl App {
             ..Default::default()
         });
         self.code_action_menu = Some((server, actions));
+    }
+
+    /// While the completion list is open (insert mode): Tab accepts, Ctrl-n
+    /// / Ctrl-p or arrows move, Esc closes it. Other keys type as usual and
+    /// the list follows.
+    fn completion_key(&mut self, key: KeyEvent) -> bool {
+        let showing = self
+            .editor
+            .completion
+            .as_ref()
+            .is_some_and(|c| !c.shown.is_empty());
+        if self.editor.mode != Mode::Insert || !showing {
+            return false;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let action = match key.code {
+            KeyCode::Tab => Action::CompletionAccept,
+            KeyCode::Down => Action::CompletionMove(1),
+            KeyCode::Up => Action::CompletionMove(-1),
+            KeyCode::Char('n') if ctrl => Action::CompletionMove(1),
+            KeyCode::Char('p') if ctrl => Action::CompletionMove(-1),
+            KeyCode::Esc => Action::CompletionClose,
+            _ => return false,
+        };
+        self.editor.apply(action);
+        self.resolve_completion();
+        true
+    }
+
+    /// A suggestion was picked whose auto-import the server sends on request.
+    fn resolve_completion(&mut self) {
+        let Some(item) = self.editor.completion_resolve.take() else {
+            return;
+        };
+        let Some(path) = self.editor.buffer.path().map(PathBuf::from) else {
+            return;
+        };
+        let Some(Lsp::Running(client)) = self.lsps.get_mut(&Server::RustAnalyzer) else {
+            return;
+        };
+        // Its edits are computed against the text with the pick in it.
+        let text = self.editor.buffer.text().clone();
+        let sent = client
+            .sync(&path, self.editor.buffer.version(), &text)
+            .and_then(|()| client.resolve_completion(&path, &item));
+        if let Err(e) = sent {
+            self.editor.error(format!("auto-import: {e}"));
+        }
+    }
+
+    /// Ask for completions as you type in a Rust file: after 2 letters of a
+    /// word, right after `.` or `::`, and again while the open list is
+    /// incomplete. Only typing (moving forward on the line) asks.
+    fn poll_completion(&mut self) {
+        if self.editor.mode != Mode::Insert {
+            self.completion_seen = None;
+            return;
+        }
+        let version = self.editor.buffer.version();
+        let cursor = self.editor.cursor;
+        let Some((seen, before)) = self.completion_seen.replace((version, cursor)) else {
+            return; // just entered insert mode
+        };
+        let typed = seen != version && cursor.line == before.line && cursor.col > before.col;
+        if !typed || self.editor.completion_quiet == Some(version) {
+            return;
+        }
+        let Some(path) = self.editor.buffer.path().map(PathBuf::from) else {
+            return;
+        };
+        if Server::for_path(&path) != Some(Server::RustAnalyzer) {
+            return;
+        }
+        let (start, word) = self.editor.word_before_cursor();
+        let line: Vec<char> = self.editor.buffer.line_string(start.line).chars().collect();
+        let prev = |n: usize| start.col.checked_sub(n).and_then(|i| line.get(i)).copied();
+        let after_dot = prev(1) == Some('.') || (prev(1) == Some(':') && prev(2) == Some(':'));
+        let ask = match &self.editor.completion {
+            Some(c) => c.incomplete,
+            None if word.starts_with(|c: char| c.is_ascii_digit()) => false,
+            None => word.chars().count() >= 2 || (word.is_empty() && after_dot),
+        };
+        if ask {
+            self.request_completion(&path);
+        }
+    }
+
+    /// Ask rust-analyzer for completions at the cursor of the active file.
+    fn request_completion(&mut self, path: &std::path::Path) {
+        let Some(Lsp::Running(client)) = self.lsps.get_mut(&Server::RustAnalyzer) else {
+            return;
+        };
+        if !client.is_ready() {
+            return;
+        }
+        let version = self.editor.buffer.version();
+        let text = self.editor.buffer.text().clone();
+        let sent = client
+            .sync(path, version, &text)
+            .and_then(|()| client.completion(path, self.editor.cursor));
+        match sent {
+            Ok(()) => self.completion_asked = Some(version),
+            Err(e) => self.lsp_died(Server::RustAnalyzer, format!("rust-analyzer: {e}")),
+        }
     }
 
     /// While the code-action menu is open, a digit runs that action (and is
@@ -1216,6 +1478,9 @@ impl App {
             return;
         };
         if self.editor.checks_running.contains(&kind.source()) {
+            if !self.rerun.contains(&kind) {
+                self.rerun.push(kind);
+            }
             return;
         }
         self.editor.checks_running.push(kind.source());
@@ -1228,6 +1493,15 @@ impl App {
     }
 
     fn on_check_result(&mut self, r: CheckResult) {
+        let kind = r.kind;
+        self.apply_check_result(r);
+        if let Some(i) = self.rerun.iter().position(|k| *k == kind) {
+            self.rerun.remove(i);
+            self.start_check(kind);
+        }
+    }
+
+    fn apply_check_result(&mut self, r: CheckResult) {
         let source = r.kind.source();
         self.editor.checks_running.retain(|s| *s != source);
         let name = match source {
@@ -1235,7 +1509,22 @@ impl App {
             DiagnosticSource::Clippy => "clippy",
             DiagnosticSource::Test => "test",
             DiagnosticSource::Yaml => "yaml",
+            DiagnosticSource::Rustfmt => "rustfmt",
         };
+        if r.error.as_deref() == Some(rim_rust::cargo::CLIPPY_BLOCKED) {
+            // `check` reports the errors; don't talk over it.
+            self.editor.diagnostics.retain(|d| d.source != source);
+            if !self
+                .editor
+                .message
+                .as_ref()
+                .is_some_and(|m| m.kind == rim_core::MessageKind::Error)
+            {
+                self.editor
+                    .info(format!("{name}: {}", rim_rust::cargo::CLIPPY_BLOCKED));
+            }
+            return;
+        }
         if let Some(e) = r.error {
             self.test_after_check &= source != DiagnosticSource::Compiler;
             self.editor.error(format!("{name}: {e}"));
@@ -1310,6 +1599,22 @@ fn leader_popup() -> Popup {
         kind: PopupKind::Menu,
         ..Default::default()
     }
+}
+
+/// The which-key style list for a prefix key, after [`PREFIX_HINT_DELAY`].
+fn prefix_popup(prefix: char) -> Option<Popup> {
+    let (_, keys) = crate::keymap::PREFIX_KEYS
+        .iter()
+        .find(|(p, _)| *p == prefix)?;
+    Some(Popup {
+        title: prefix.to_string(),
+        lines: keys
+            .iter()
+            .map(|(k, what)| format!("{prefix}{k}  {what}"))
+            .collect(),
+        kind: PopupKind::Menu,
+        ..Default::default()
+    })
 }
 
 /// Draw when something changed, or for the next frame of a spinner.

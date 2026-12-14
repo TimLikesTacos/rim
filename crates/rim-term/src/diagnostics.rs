@@ -12,6 +12,7 @@ fn rank(d: &Diagnostic) -> (Severity, u8) {
         DiagnosticSource::Test => 1,
         DiagnosticSource::Clippy => 2,
         DiagnosticSource::Yaml => 3,
+        DiagnosticSource::Rustfmt => 4,
     };
     (d.severity, source)
 }
@@ -36,9 +37,9 @@ pub fn sign(diags: &[&Diagnostic], line: usize) -> Option<(char, Style)> {
     let c = match (d.source, d.severity) {
         (DiagnosticSource::Clippy, _) => 'C',
         (DiagnosticSource::Test, _) => 'T',
-        (DiagnosticSource::Compiler | DiagnosticSource::Yaml, Severity::Error) => 'E',
-        (DiagnosticSource::Compiler | DiagnosticSource::Yaml, Severity::Warning) => 'W',
-        (DiagnosticSource::Compiler | DiagnosticSource::Yaml, _) => 'i',
+        (_, Severity::Error) => 'E',
+        (_, Severity::Warning) => 'W',
+        _ => 'i',
     };
     Some((c, theme::gutter_sign(color(d))))
 }
@@ -95,6 +96,7 @@ mod tests {
             source,
             code: None,
             message: msg.into(),
+            detail: None,
         }
     }
 

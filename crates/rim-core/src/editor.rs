@@ -8,10 +8,14 @@ use crate::layout::{Area, Layout};
 use crate::mode::Mode;
 use crate::tree::FileTree;
 
+mod completion;
+mod detail;
+mod files;
 mod folds;
 mod format;
 mod jumps;
 mod locations;
+mod notes;
 mod substitute;
 mod views;
 use views::RESIZE_HINT;
@@ -104,6 +108,9 @@ pub enum PopupKind {
     Menu,
     /// Docs for the symbol under the cursor, next to the cursor.
     Hover,
+    /// The full text of a problem (rustc's rendered error, a failing
+    /// test's output): a big box over the text.
+    Detail,
 }
 
 /// The problems panel at the bottom. Its contents are
@@ -172,6 +179,19 @@ pub struct Editor {
     pub mode: Mode,
     /// Text typed after `:` (without the colon).
     pub command_line: String,
+    /// Suggestions while typing (insert mode), if open.
+    pub completion: Option<crate::completion::Completion>,
+    /// Buffer version at which the list was accepted or dismissed: don't
+    /// pop it up again until the text changes.
+    pub completion_quiet: Option<u64>,
+    /// A picked suggestion whose other edits (an auto-import) the server
+    /// still has to send: its opaque data, for the app to ask for.
+    pub completion_resolve: Option<String>,
+    /// Show inferred types inline (`:inlays`, Space i).
+    pub inlay_hints: bool,
+    /// The mode to go back to when the command line is done: the tree, if
+    /// it was opened from there (so file operations keep you in the tree).
+    pub command_return: Mode,
     pub message: Option<Message>,
     /// Latest diagnostics from cargo check / clippy (all files).
     pub diagnostics: Vec<Diagnostic>,
@@ -240,6 +260,8 @@ pub struct Editor {
     pub spell_check: bool,
     /// The terminal panel (shell / Claude) at the bottom.
     pub terminal: crate::terminal::TerminalPanel,
+    /// The project's notes file, once loaded (see [`Self::set_note_store`]).
+    note_store: Option<crate::note::NoteStore>,
 }
 
 impl Editor {
@@ -250,6 +272,11 @@ impl Editor {
             desired_col: 0,
             mode: Mode::Normal,
             command_line: String::new(),
+            command_return: Mode::Normal,
+            inlay_hints: true,
+            completion: None,
+            completion_quiet: None,
+            completion_resolve: None,
             message: None,
             diagnostics: Vec::new(),
             checks_running: Vec::new(),
@@ -292,6 +319,7 @@ impl Editor {
             misspellings: std::collections::HashMap::new(),
             spell_check: true,
             terminal: crate::terminal::TerminalPanel::default(),
+            note_store: None,
         }
     }
 
@@ -355,6 +383,7 @@ impl Editor {
         if let Some(from) = jump_from {
             self.record_jump(from);
         }
+        self.refilter_completion();
         self.reveal_cursor();
         self.scroll_to_cursor();
     }
@@ -469,7 +498,7 @@ impl Editor {
                     self.set_mode(Mode::Normal);
                 }
             }
-            Action::CommandCancel => self.set_mode(Mode::Normal),
+            Action::CommandCancel => self.set_mode(self.command_return),
 
             Action::Save => self.save(None),
             Action::SaveAs(p) => self.save(Some(p)),
@@ -515,6 +544,23 @@ impl Editor {
             }
             Action::ApplyEdits(files) => self.apply_file_edits(files),
             Action::ShowLocations(list) => self.show_locations(list),
+            Action::ShowProblemDetail => self.show_problem_detail(),
+            Action::CompletionAccept => self.accept_completion(),
+            Action::CompletionMove(n) => {
+                if let Some(c) = &mut self.completion {
+                    c.move_by(n);
+                }
+            }
+            Action::CompletionClose => self.close_completion(),
+            Action::CompletionEdits(edits) => self.apply_completion_edits(&edits),
+            Action::ToggleInlayHints => {
+                self.inlay_hints = !self.inlay_hints;
+                self.info(if self.inlay_hints {
+                    "type hints on"
+                } else {
+                    "type hints off"
+                });
+            }
             Action::PopupFocus => {
                 if let Some(p) = &mut self.popup {
                     p.focused = true;
@@ -553,6 +599,11 @@ impl Editor {
             Action::NextMisspelling => self.goto_misspelling(true),
             Action::PrevMisspelling => self.goto_misspelling(false),
             Action::ReplaceText { start, end, text } => self.replace_text(start, end, &text),
+            Action::EditNote => self.edit_note(),
+            Action::SetNote(text) => self.set_note(&text),
+            Action::NextNote => self.goto_note(true),
+            Action::PrevNote => self.goto_note(false),
+            Action::ListNotes => self.list_notes(),
             Action::CommandPrefill(text) => {
                 self.set_mode(Mode::Command);
                 self.command_line = text;
@@ -585,6 +636,7 @@ impl Editor {
             Action::TreeLast => self.tree.select_last(),
             Action::TreeCollapse => self.tree.collapse_or_parent(),
             Action::TreeRefresh => self.tree.refresh(),
+            Action::TreeFileOp(op) => self.tree_file_op(op),
             Action::FindStart => {
                 if self.mode != Mode::Find {
                     self.find_return = (self.tree.visible, self.mode);
@@ -680,6 +732,13 @@ impl Editor {
         if mode.is_prompt() {
             self.command_line.clear();
         }
+        if mode == Mode::Command && self.mode != Mode::Command {
+            self.command_return = if self.mode == Mode::Tree {
+                Mode::Tree
+            } else {
+                Mode::Normal
+            };
+        }
         if mode.is_visual() && !self.mode.is_visual() {
             self.visual_anchor = self.cursor;
         }
@@ -689,6 +748,27 @@ impl Editor {
     }
 
     // --------------------------------------------------------------- files
+
+    /// Inlay hints arrived for the open file at `path`, computed for buffer
+    /// version `version` (dropped if it has changed since).
+    pub fn set_inlays(
+        &mut self,
+        path: &std::path::Path,
+        hints: Vec<crate::InlayHint>,
+        version: u64,
+    ) {
+        if let Some(b) = self.buffers_mut().find(|b| b.path() == Some(path)) {
+            b.set_inlays(hints, version);
+        }
+    }
+
+    /// Every open file's hints may be out of date (the server changed its
+    /// mind, e.g. after loading the project): ask again.
+    pub fn invalidate_inlays(&mut self) {
+        for b in self.buffers_mut() {
+            b.invalidate_inlays();
+        }
+    }
 
     /// Paths of all open files, active one first.
     pub fn open_paths(&self) -> impl Iterator<Item = &std::path::Path> {
@@ -793,7 +873,8 @@ impl Editor {
             return;
         }
         match Buffer::open(&path) {
-            Ok(b) => {
+            Ok(mut b) => {
+                self.attach_notes(&mut b);
                 let id = self.next_doc_id;
                 self.next_doc_id += 1;
                 self.switch_to(Document::new(b, id));
@@ -829,6 +910,7 @@ impl Editor {
                 Err(e) => failed.push(format!("{}: {e}", display_name(b.path()))),
             }
         }
+        self.store_all_notes();
         if failed.is_empty() {
             self.info(format!("{saved} file(s) written"));
         } else {
@@ -904,6 +986,7 @@ impl Editor {
         };
         match res {
             Ok(()) => {
+                self.store_notes();
                 let name = self
                     .buffer
                     .path()
@@ -1556,6 +1639,7 @@ fn is_history(action: &Action) -> bool {
         | Action::TreeOpen
         | Action::TreeCollapse
         | Action::TreeRefresh
+        | Action::TreeFileOp(_)
         | Action::FindStart
         | Action::FindInput(_)
         | Action::FindBackspace
@@ -1586,6 +1670,8 @@ fn is_history(action: &Action) -> bool {
         | Action::LocationPrev
         | Action::CloseLocations
         | Action::PopupFocus
+        | Action::ShowProblemDetail
+        | Action::ToggleInlayHints
         | Action::PopupScroll(_)
         | Action::PopupHalfPage(_)
         | Action::PopupTop
@@ -1595,7 +1681,11 @@ fn is_history(action: &Action) -> bool {
         | Action::JumpBack
         | Action::JumpForward
         | Action::NextMisspelling
-        | Action::PrevMisspelling => true,
+        | Action::PrevMisspelling
+        | Action::EditNote
+        | Action::NextNote
+        | Action::PrevNote
+        | Action::ListNotes => true,
         Action::Repeat(_, inner) => is_history(inner),
         _ => false,
     }

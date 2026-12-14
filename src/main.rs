@@ -1,5 +1,6 @@
 mod app;
 mod commands;
+mod files;
 mod git;
 mod help;
 mod keymap;
@@ -48,6 +49,12 @@ fn main() -> Result<()> {
     editor.tree = FileTree::new(std::path::absolute(&tree_root).unwrap_or(tree_root));
     if dir_arg.is_some() {
         editor.apply(Action::FocusTree);
+    }
+    if let Some(root) = &project_root {
+        match rim_core::NoteStore::load(root) {
+            Ok(store) => editor.set_note_store(store),
+            Err(e) => editor.error(format!("notes not loaded: {e}")),
+        }
     }
     if let Some(e) = config_err {
         editor.error(format!("config error (using defaults): {e}"));

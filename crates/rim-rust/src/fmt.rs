@@ -10,16 +10,39 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use rim_core::Position;
+
 /// How long rustfmt may take before we give up (and save unformatted).
 pub const TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Edition used when no Cargo.toml says otherwise.
 const DEFAULT_EDITION: &str = "2024";
 
+/// Why rustfmt couldn't format a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FmtError {
+    /// Short reason, e.g. "syntax error: expected `;`".
+    pub message: String,
+    /// Where in the file the error is (zero-based, char columns), when
+    /// rustfmt said: a syntax error it found while parsing.
+    pub at: Option<Position>,
+}
+
+impl std::fmt::Display for FmtError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<String> for FmtError {
+    fn from(message: String) -> Self {
+        FmtError { message, at: None }
+    }
+}
+
 /// Format `text` (a whole `.rs` file) as rustfmt would for the file at
-/// `path`. Returns the formatted text, or a short reason it couldn't be
-/// formatted (e.g. "syntax error: expected `;`").
-pub fn format(text: &str, path: &Path) -> Result<String, String> {
+/// `path`. Returns the formatted text, or why it couldn't be formatted.
+pub fn format(text: &str, path: &Path) -> Result<String, FmtError> {
     let dir = path
         .parent()
         .filter(|d| d.is_dir())
@@ -38,7 +61,8 @@ pub fn format(text: &str, path: &Path) -> Result<String, String> {
             } else {
                 format!("can't run rustfmt: {e}")
             }
-        })?;
+        })
+        .map_err(FmtError::from)?;
 
     // Feed stdin and drain the pipes on threads, so a big file can't
     // deadlock on full pipe buffers while we wait with a timeout.
@@ -70,9 +94,9 @@ pub fn format(text: &str, path: &Path) -> Result<String, String> {
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("rustfmt timed out".into());
+                return Err(String::from("rustfmt timed out").into());
             }
-            Err(e) => return Err(format!("rustfmt: {e}")),
+            Err(e) => return Err(format!("rustfmt: {e}").into()),
         }
     };
     let _ = writer.join();
@@ -84,10 +108,24 @@ pub fn format(text: &str, path: &Path) -> Result<String, String> {
     let first = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     let first = first.strip_prefix("error: ").unwrap_or(first);
     Err(if status.code() == Some(1) {
-        format!("syntax error: {first}")
+        FmtError {
+            message: format!("syntax error: {first}"),
+            at: error_position(&stderr),
+        }
     } else {
-        format!("rustfmt failed: {first}")
+        format!("rustfmt failed: {first}").into()
     })
+}
+
+/// The location of the first error in rustfmt's stderr: its
+/// ` --> <stdin>:LINE:COL` line (1-based; columns count chars, as rustc's do).
+fn error_position(stderr: &str) -> Option<Position> {
+    let loc = stderr
+        .lines()
+        .find_map(|l| l.trim_start().strip_prefix("--> <stdin>:"))?;
+    let (line, col) = loc.trim().split_once(':')?;
+    let (line, col): (usize, usize) = (line.parse().ok()?, col.parse().ok()?);
+    Some(Position::new(line.checked_sub(1)?, col.saturating_sub(1)))
 }
 
 /// The Rust edition for files in `dir`: `package.edition` of the nearest
@@ -125,6 +163,13 @@ pub fn edition_for(dir: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn syntax_error_has_position() {
+        let stderr = "error: this file contains an unclosed delimiter\n --> <stdin>:4:3\n  |\n";
+        assert_eq!(error_position(stderr), Some(Position::new(3, 2)));
+        assert_eq!(error_position("error: nope\n"), None);
+    }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("rim-fmt-{name}-{}", std::process::id()));
@@ -177,8 +222,9 @@ mod tests {
             "fn main() {\n    let x = 1;\n}\n"
         );
         let err = format("fn main(){let x=1\n", &path).unwrap_err();
-        assert!(err.starts_with("syntax error: "), "{err}");
-        assert!(err.contains("unclosed delimiter"), "{err}");
+        assert!(err.message.starts_with("syntax error: "), "{err}");
+        assert!(err.message.contains("unclosed delimiter"), "{err}");
+        assert!(err.at.is_some(), "{err:?}");
     }
 
     #[test]

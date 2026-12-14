@@ -143,6 +143,10 @@ pub enum Action {
     TreeCollapse,
     /// Re-read the directory from disk.
     TreeRefresh,
+    /// Start a file operation on the selected entry: the command line is
+    /// filled in (`:new dir/`, `:mv a b`, `:cp a b`, `:rm a`) to finish
+    /// and confirm with Enter.
+    TreeFileOp(TreeFileOp),
 
     // --- fuzzy file search (in the sidebar) ---
     FindStart,
@@ -154,7 +158,23 @@ pub enum Action {
     FindOpen,
     FindCancel,
 
+    // --- completion (insert mode, while the list is open) ---
+    /// Tab: insert the selected suggestion.
+    CompletionAccept,
+    /// Ctrl-n / Ctrl-p, arrows: move the selection (wraps).
+    CompletionMove(isize),
+    /// Esc: close the list, stay in insert mode.
+    CompletionClose,
+    /// Late edits of a picked suggestion (its auto-import), from the server.
+    CompletionEdits(Vec<crate::textedit::TextEdit>),
+
+    /// Show / hide inferred types inline (`:inlays`, Space i).
+    ToggleInlayHints,
+
     // --- problems panel ---
+    /// The full text of a problem (`Space d`: on the cursor line; `K` in
+    /// the problems panel: the selected one), in a scrollable box.
+    ShowProblemDetail,
     /// Closed: open and focus. Open: focus. Focused: close.
     ToggleProblems,
     ProblemsMove(isize),
@@ -254,4 +274,28 @@ pub enum Action {
         end: crate::buffer::Position,
         text: String,
     },
+
+    // --- notes on lines (see `note.rs`) ---
+    /// `Space n`: `:note ` with the cursor line's note to edit.
+    EditNote,
+    /// `:note <text>`: put a note on the cursor line; empty removes it.
+    SetNote(String),
+    /// `]n` / `[n`: the next / previous note in this file.
+    NextNote,
+    PrevNote,
+    /// `:notes`: every note in the project, as a location list.
+    ListNotes,
+}
+
+/// File operations started from the tree (see [`Action::TreeFileOp`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeFileOp {
+    /// `a`: a new file (or directory, ending in `/`) next to the selection.
+    Add,
+    /// `r`: rename / move.
+    Rename,
+    /// `c`: copy.
+    Copy,
+    /// `d`: delete (to the trash).
+    Delete,
 }

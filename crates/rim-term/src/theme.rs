@@ -55,9 +55,9 @@ pub fn diagnostic_color(source: DiagnosticSource, severity: Severity) -> Color {
         (DiagnosticSource::Clippy, _) => CLIPPY,
         (DiagnosticSource::Test, _) => TEST,
         // YAML errors only show in YAML files: no clash with rustc's colours.
-        (DiagnosticSource::Compiler | DiagnosticSource::Yaml, Severity::Error) => ERROR,
-        (DiagnosticSource::Compiler | DiagnosticSource::Yaml, Severity::Warning) => WARNING,
-        (DiagnosticSource::Compiler | DiagnosticSource::Yaml, _) => NOTE,
+        (_, Severity::Error) => ERROR,
+        (_, Severity::Warning) => WARNING,
+        _ => NOTE,
     }
 }
 
@@ -73,6 +73,21 @@ pub fn diagnostic_eol(color: Color) -> Style {
     Style::default()
         .fg(color)
         .add_modifier(Modifier::DIM | Modifier::ITALIC)
+}
+
+/// A note on a line (`Space n`), after the text.
+/// Inlay hints (inferred types): there, but clearly not text.
+pub fn inlay() -> Style {
+    Style::default().fg(GRAY).add_modifier(Modifier::ITALIC)
+}
+
+pub fn note() -> Style {
+    Style::default().fg(GREEN).add_modifier(Modifier::ITALIC)
+}
+
+/// Gutter mark of a noted line (when no diagnostic takes the spot).
+pub fn note_sign() -> Style {
+    Style::default().fg(GREEN).add_modifier(Modifier::BOLD)
 }
 
 pub fn gutter_sign(color: Color) -> Style {
@@ -160,6 +175,24 @@ pub fn popup() -> Style {
     Style::default().bg(BAR_BG).fg(FG)
 }
 
+/// The highlighted row of the completion list.
+pub fn completion_selected() -> Style {
+    Style::default()
+        .bg(SELECTION_BG)
+        .fg(FG)
+        .add_modifier(Modifier::BOLD)
+}
+
+/// The kind column (`fn`, `field`, ...) of the completion list.
+pub fn completion_kind() -> Style {
+    Style::default().fg(MAGENTA)
+}
+
+/// The type / signature column of the completion list.
+pub fn completion_detail() -> Style {
+    Style::default().fg(GRAY).remove_modifier(Modifier::BOLD)
+}
+
 pub fn popup_border() -> Style {
     Style::default().bg(BAR_BG).fg(GRAY)
 }
@@ -233,7 +266,7 @@ pub fn status_mode(mode: Mode) -> Style {
 /// Source label in the status line (`rustc` / `clippy`).
 pub fn status_source(source: DiagnosticSource) -> Style {
     let fg = match source {
-        DiagnosticSource::Compiler | DiagnosticSource::Yaml => FG,
+        DiagnosticSource::Compiler | DiagnosticSource::Yaml | DiagnosticSource::Rustfmt => FG,
         DiagnosticSource::Clippy => CLIPPY,
         DiagnosticSource::Test => TEST,
     };

@@ -7,7 +7,7 @@
 
 use ratatui::style::{Color, Style};
 use ratatui::text::Span;
-use rim_core::{HighlightSpan, Position};
+use rim_core::{HighlightSpan, InlayHint, Position};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme;
@@ -32,16 +32,43 @@ fn glyph(c: char) -> char {
 
 /// Virtual column of char index `col` in `line`.
 pub fn visual_col(line: &str, col: usize, tab: usize) -> usize {
-    line.chars()
-        .take(col)
-        .fold(0, |v, c| v + char_width(c, v, tab))
+    visual_col_with(line, col, tab, &[])
 }
 
-/// Char index at screen column `vcol` (inverse of [`visual_col`]); a column
-/// inside a wide char or tab maps to that char, past the end to the end.
-pub fn col_at_visual(line: &str, vcol: usize, tab: usize) -> usize {
+/// Cells of the inlay hints drawn before char `i` (those at columns up to
+/// `i` not counted yet; `next` is the first one not counted).
+fn inlays_before(inlays: &[InlayHint], next: &mut usize, i: usize) -> usize {
+    let mut cells = 0;
+    while let Some(h) = inlays.get(*next).filter(|h| h.pos.col <= i) {
+        cells += h.label.width();
+        *next += 1;
+    }
+    cells
+}
+
+/// [`visual_col`] on a line showing `inlays` (sorted by column): a char
+/// comes after the hints at its column.
+pub fn visual_col_with(line: &str, col: usize, tab: usize, inlays: &[InlayHint]) -> usize {
+    let mut next = 0;
+    let mut v = 0;
+    for (i, c) in line.chars().take(col).enumerate() {
+        v += inlays_before(inlays, &mut next, i);
+        v += char_width(c, v, tab);
+    }
+    v + inlays_before(inlays, &mut next, col)
+}
+
+/// Char index at screen column `vcol` (inverse of [`visual_col_with`]) on
+/// a line showing `inlays`. A column inside a wide char or tab maps to that
+/// char, inside a hint to the char after it, past the end to the end.
+pub fn col_at_visual_with(line: &str, vcol: usize, tab: usize, inlays: &[InlayHint]) -> usize {
+    let mut next = 0;
     let mut v = 0;
     for (i, c) in line.chars().enumerate() {
+        v += inlays_before(inlays, &mut next, i);
+        if vcol < v {
+            return i;
+        }
         let w = char_width(c, v, tab);
         if vcol < v + w.max(1) {
             return i;
@@ -53,8 +80,14 @@ pub fn col_at_visual(line: &str, vcol: usize, tab: usize) -> usize {
 
 /// Horizontal scroll offset, computed statelessly from the cursor: the
 /// minimum shift that keeps the cursor's cell(s) inside `width` columns.
-pub fn hscroll(line: &str, cursor_col: usize, tab: usize, width: usize) -> usize {
-    let vcol = visual_col(line, cursor_col, tab);
+pub fn hscroll(
+    line: &str,
+    cursor_col: usize,
+    tab: usize,
+    width: usize,
+    inlays: &[InlayHint],
+) -> usize {
+    let vcol = visual_col_with(line, cursor_col, tab, inlays);
     let cursor_cells = line
         .chars()
         .nth(cursor_col)
@@ -100,6 +133,8 @@ pub struct Decorations<'a> {
     pub marker: Option<(String, Style)>,
     /// Dimmed message shown after the end of the line, if it fits.
     pub eol: Option<(String, Style)>,
+    /// Inlay hints drawn between the chars, sorted by column.
+    pub inlays: &'a [InlayHint],
 }
 
 /// Collects text into spans, merging runs that share a style.
@@ -176,7 +211,26 @@ pub fn render_line(
     let right = hscroll + width;
     let mut out = SpanBuilder::default();
     let mut vcol = 0;
-    for (&c, &style) in chars.iter().zip(&styles) {
+    let mut next_inlay = 0;
+    // Inlay hints at (or before) char `i`, clipped to the window.
+    let mut inlays = |i: usize, vcol: &mut usize, out: &mut SpanBuilder| {
+        while let Some(h) = deco.inlays.get(next_inlay).filter(|h| h.pos.col <= i) {
+            next_inlay += 1;
+            for c in h.label.chars() {
+                let w = c.width().unwrap_or(1);
+                if *vcol >= hscroll && *vcol + w <= right {
+                    out.push_char(glyph(c), w, theme::inlay());
+                } else if *vcol < right && *vcol + w > hscroll {
+                    // A wide char cut by the window edge.
+                    let cells = (*vcol + w).min(right) - (*vcol).max(hscroll);
+                    out.push(&" ".repeat(cells), cells, theme::inlay());
+                }
+                *vcol += w;
+            }
+        }
+    };
+    for (i, (&c, &style)) in chars.iter().zip(&styles).enumerate() {
+        inlays(i, &mut vcol, &mut out);
         if vcol >= right {
             break;
         }
@@ -197,6 +251,10 @@ pub fn render_line(
             }
         }
         vcol += w;
+    }
+
+    if vcol < right {
+        inlays(n, &mut vcol, &mut out);
     }
 
     // Selected line break: one highlighted cell after the text.
@@ -260,6 +318,45 @@ mod tests {
     #[test]
     fn widths_with_tabs_and_wide_chars() {
         assert_eq!(visual_col("\tx", 1, 4), 4);
+        let hint = |col: usize, label: &str| InlayHint {
+            pos: Position::new(0, col),
+            label: label.into(),
+        };
+        // `let x: u8 = 1;` with `: u8` after `x` (col 5).
+        let hints = [hint(5, ": u8")];
+        let line = "let x = 1;";
+        assert_eq!(visual_col_with(line, 4, 4, &hints), 4);
+        assert_eq!(visual_col_with(line, 5, 4, &hints), 9);
+        assert_eq!(visual_col_with(line, 10, 4, &hints), 14);
+        // Clicking on the hint lands after it.
+        assert_eq!(col_at_visual_with(line, 6, 4, &hints), 5);
+        assert_eq!(col_at_visual_with(line, 9, 4, &hints), 5);
+        assert_eq!(col_at_visual_with(line, 10, 4, &hints), 6);
+        let deco = Decorations {
+            inlays: &hints,
+            ..Default::default()
+        };
+        let drawn: String = render_line(line, 4, 0, 40, &deco)
+            .iter()
+            .map(|s| s.content.to_string())
+            .collect();
+        assert_eq!(drawn, "let x: u8 = 1;");
+        let clipped: String = render_line(line, 4, 6, 5, &deco)
+            .iter()
+            .map(|s| s.content.to_string())
+            .collect();
+        assert_eq!(clipped, " u8 =");
+        // A hint at the end of the line.
+        let end = [hint(10, " // x")];
+        let deco = Decorations {
+            inlays: &end,
+            ..Default::default()
+        };
+        let drawn: String = render_line(line, 4, 0, 40, &deco)
+            .iter()
+            .map(|s| s.content.to_string())
+            .collect();
+        assert_eq!(drawn, "let x = 1; // x");
         assert_eq!(visual_col("ab\tx", 3, 4), 4);
         assert_eq!(visual_col("日本x", 2, 4), 4);
     }
@@ -267,14 +364,14 @@ mod tests {
     #[test]
     fn hscroll_keeps_cursor_visible() {
         let line = "0123456789abcdef";
-        assert_eq!(hscroll(line, 5, 4, 10), 0);
-        assert_eq!(hscroll(line, 9, 4, 10), 0);
-        assert_eq!(hscroll(line, 10, 4, 10), 1);
-        assert_eq!(hscroll(line, 15, 4, 10), 6);
+        assert_eq!(hscroll(line, 5, 4, 10, &[]), 0);
+        assert_eq!(hscroll(line, 9, 4, 10, &[]), 0);
+        assert_eq!(hscroll(line, 10, 4, 10, &[]), 1);
+        assert_eq!(hscroll(line, 15, 4, 10, &[]), 6);
         // Insert mode past the end of the line.
-        assert_eq!(hscroll(line, 16, 4, 10), 7);
+        assert_eq!(hscroll(line, 16, 4, 10, &[]), 7);
         // Wide char under the cursor needs both cells visible.
-        assert_eq!(hscroll("abcd日", 4, 4, 5), 1);
+        assert_eq!(hscroll("abcd日", 4, 4, 5, &[]), 1);
     }
 
     #[test]

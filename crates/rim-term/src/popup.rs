@@ -12,6 +12,8 @@ use crate::{Regions, text, theme, to_area};
 /// Most rows a hover popup shows at once; longer docs scroll (`K` again).
 const MAX_HOVER_ROWS: u16 = 16;
 const MAX_HOVER_WIDTH: u16 = 84;
+/// Widest a problem's detail box gets (rustc output is ~100 columns at most).
+const MAX_DETAIL_WIDTH: u16 = 110;
 
 pub fn draw(frame: &mut Frame, regions: &Regions, editor: &Editor, popup: &Popup) {
     let Some(area) = popup_area(regions, editor, popup) else {
@@ -64,6 +66,7 @@ fn popup_area(regions: &Regions, editor: &Editor, popup: &Popup) -> Option<Rect>
     match popup.kind {
         PopupKind::Menu => menu_area(regions.text, popup),
         PopupKind::Hover => hover_area(regions, editor, popup),
+        PopupKind::Detail => detail_area(regions.text, popup),
     }
 }
 
@@ -90,6 +93,9 @@ fn content_rows(popup: &Popup, width: u16) -> usize {
 fn styled_lines(popup: &Popup, width: usize) -> Vec<Line<'static>> {
     let mut in_code = false;
     let mut out = Vec::new();
+    if popup.kind == PopupKind::Detail {
+        return popup.lines.iter().map(|l| detail_line(l)).collect();
+    }
     for l in &popup.lines {
         if l.trim_start().starts_with("```") {
             in_code = !in_code;
@@ -127,6 +133,31 @@ fn styled_lines(popup: &Popup, width: usize) -> Vec<Line<'static>> {
         }
     }
     out
+}
+
+/// A line of rustc's rendered output (or test output): headlines stand
+/// out, the source snippet (`-->`, `|` gutter) is code, the rest plain.
+fn detail_line(l: &str) -> Line<'static> {
+    let t = l.trim_start();
+    let headline = ["error", "warning", "thread '"]
+        .iter()
+        .any(|p| l.starts_with(p));
+    let style = if headline {
+        theme::popup_heading()
+    } else if t.starts_with("-->") || t.starts_with("::: ") || snippet_gutter(l) {
+        theme::popup_code()
+    } else {
+        theme::popup()
+    };
+    Line::from(Span::styled(l.to_string(), style))
+}
+
+/// `12 |     let x = ...` / `   |         ^^^ label`: a line number (or
+/// nothing) then `|`.
+fn snippet_gutter(l: &str) -> bool {
+    l.split_once('|')
+        .is_some_and(|(before, _)| before.trim().chars().all(|c| c.is_ascii_digit()))
+        && !l.trim_start().starts_with('=')
 }
 
 /// The text of a Markdown heading (`## Title` -> `Title`).
@@ -188,6 +219,25 @@ fn menu_area(text: Rect, popup: &Popup) -> Option<Rect> {
     Some(Rect::new(text.right() - w, text.bottom() - h, w, h))
 }
 
+/// Centred over the text, as big as the content needs (code snippets are
+/// not wrapped up to [`MAX_DETAIL_WIDTH`]), leaving a margin.
+fn detail_area(text: Rect, popup: &Popup) -> Option<Rect> {
+    let widest = content_widths(popup)
+        .chain([popup.title.width() + 2])
+        .max()? as u16;
+    let w = (widest + 4)
+        .min(MAX_DETAIL_WIDTH)
+        .min(text.width.saturating_sub(4))
+        .max(20.min(text.width));
+    let rows = content_rows(popup, w.saturating_sub(2)) as u16;
+    let h = (rows + 2)
+        .min(text.height.saturating_sub(2))
+        .max(3.min(text.height));
+    let x = text.x + (text.width - w) / 2;
+    let y = text.y + (text.height - h) / 2;
+    Some(Rect::new(x, y, w, h))
+}
+
 /// Below the cursor if it fits, else above; never off screen.
 fn hover_area(regions: &Regions, editor: &Editor, popup: &Popup) -> Option<Rect> {
     let screen = regions.text;
@@ -197,9 +247,11 @@ fn hover_area(regions: &Regions, editor: &Editor, popup: &Popup) -> Option<Rect>
         .find(|v| v.active)?;
     let tab = editor.config.editor.tab_width.max(1);
     let line = view.buffer.line_string(view.cursor.line);
-    let vcol = text::visual_col(&line, view.cursor.col, tab) - crate::view_hscroll(editor, &view);
+    let inlays = crate::line_inlays(editor, &view, view.cursor.line);
+    let vcol = text::visual_col_with(&line, view.cursor.col, tab, inlays)
+        - crate::view_hscroll(editor, &view);
     let cx = view.text.x + crate::gutter_width(editor, view.buffer) + vcol as u16;
-    let cy = view.text.y + view.cursor.line.saturating_sub(view.scroll) as u16;
+    let cy = view.text.y + crate::cursor_row(&view, view.text.height)?;
 
     let longest = content_widths(popup).max().unwrap_or(0) as u16;
     let mut w = (longest + 2)
@@ -337,6 +389,29 @@ mod tests {
             })
             .collect();
         (rows, sizes)
+    }
+
+    #[test]
+    fn hover_below_a_closed_fold_sits_under_the_cursor() {
+        // 20 folded lines above the cursor: it's on screen row 1, not 21,
+        // and the popup (the cheat sheet is one) must still show under it.
+        let body: String = (0..20).map(|i| format!("    l{i}();\n")).collect();
+        let mut e = Editor::new(
+            rim_core::Buffer::from_text(&format!("fn a() {{\n{body}}}\nfn b() {{}}\n")),
+            rim_core::Config::default(),
+        );
+        let screen = Rect::new(0, 0, 40, 14);
+        e.set_text_area(to_area(crate::regions(screen, &e).text));
+        e.apply(rim_core::Action::FoldClose);
+        e.apply(rim_core::Action::Move(rim_core::Motion::Down));
+        e.popup = Some(Popup {
+            title: "keys".into(),
+            lines: vec!["one".into(), "two".into()],
+            kind: PopupKind::Hover,
+            ..Default::default()
+        });
+        let area = popup_area(&crate::regions(screen, &e), &e, e.popup.as_ref().unwrap());
+        assert_eq!(area.map(|a| (a.y, a.height)), Some((2, 4)));
     }
 
     #[test]

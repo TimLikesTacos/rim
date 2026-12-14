@@ -27,6 +27,7 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("K", "docs for the symbol (K again to scroll them)"),
             ("Ctrl-o  Tab", "jump back, jump forward"),
             ("{count}", "repeat: 3j, 2dd, 5x, 3rx"),
+            ("g z ] [ (pause)", "list the keys that can follow"),
         ],
     ),
     (
@@ -66,6 +67,16 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "Notes on lines (kept in .rim/notes.md)",
+        &[
+            (
+                "Space n",
+                "write / edit the note on this line (empty removes)",
+            ),
+            ("]n [n", "next / previous note in this file"),
+        ],
+    ),
+    (
         "Visual",
         &[
             ("d x", "delete the selection"),
@@ -78,8 +89,9 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
     (
         "Insert",
         &[
-            ("Esc", "back to normal"),
-            ("Tab", "insert 4 spaces"),
+            ("Esc", "back to normal (first closes the suggestions)"),
+            ("Tab", "accept the suggestion, else insert 4 spaces"),
+            ("Ctrl-n Ctrl-p  Up Down", "move in the suggestions"),
             ("arrows Home End", "move"),
         ],
     ),
@@ -115,7 +127,11 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("l Enter", "open the file, expand the folder"),
             ("h", "collapse"),
             ("/", "find a file (fuzzy)"),
-            ("r", "refresh"),
+            ("a", "new file (end with / for a folder)"),
+            ("r", "rename / move"),
+            ("c", "copy"),
+            ("d", "delete (to the trash)"),
+            ("R", "refresh"),
             ("q", "close the tree"),
             ("Esc Ctrl-l", "back to the text"),
         ],
@@ -125,6 +141,7 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("j k  gg G", "move"),
             ("Enter l", "jump there"),
+            ("K", "the full error / test output"),
             ("Esc", "close the results list, then back to the text"),
             ("q", "close the results list, then the panel"),
         ],
@@ -157,6 +174,10 @@ const COMMANDS: &[(&str, &str)] = &[
     (":wq  :x", "save and quit"),
     (":qa  :qa!  :wqa", "quit everything"),
     (":e <file>", "open a file"),
+    (":inlays", "show / hide inferred types (Space i)"),
+    (":new <path>", "create a file (or folder, ending in /)"),
+    (":mv <from> <to>  :cp", "move / copy a file or folder"),
+    (":rm <path>", "move a file or folder to the trash"),
     (":{n}", "go to line n"),
     (":/text", "search this file"),
     (
@@ -192,6 +213,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (":keys [word]", "this cheat sheet, filtered by word"),
     (":todo <text>", "queue a rim dev task in rim's TODO.md"),
+    (
+        ":note [text]  :notes",
+        "note this line (no text: remove); list all notes",
+    ),
 ];
 
 /// The cheat sheet as a focused, scrollable popup, keeping only the

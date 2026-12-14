@@ -116,6 +116,12 @@ pub fn run_check(root: &Path, kind: CheckKind, config: &RustConfig) -> CheckResu
         return fail(cargo_error(&stderr).unwrap_or_else(|| format!("cargo {}", output.status)));
     }
 
+    // Clippy can't lint code that doesn't compile; saying "clean" would
+    // hide the errors `check` just reported.
+    if kind == CheckKind::Clippy && all.iter().any(is_build_error) {
+        return fail(CLIPPY_BLOCKED.into());
+    }
+
     CheckResult {
         kind,
         diagnostics: all.into_iter().filter(|d| keep(d, kind, config)).collect(),
@@ -155,6 +161,14 @@ fn cargo_error(stderr: &str) -> Option<String> {
         .find(|l| l.starts_with("error"))
         .or_else(|| lines().next_back())
         .map(|l| l.strip_prefix("error: ").unwrap_or(l).to_string())
+}
+
+/// `CheckResult::error` when clippy didn't lint because the build failed.
+pub const CLIPPY_BLOCKED: &str = "not run: the code doesn't compile";
+
+/// A compile error (not a clippy lint set to deny).
+fn is_build_error(d: &Diagnostic) -> bool {
+    d.severity == Severity::Error && !d.code.as_deref().is_some_and(|c| c.starts_with("clippy::"))
 }
 
 /// Should this diagnostic be shown, given the check kind and config?
@@ -200,7 +214,12 @@ fn parse_messages(json: &str, root: &Path, kind: CheckKind) -> Vec<Diagnostic> {
             continue;
         };
         // `--all-targets` compiles lib and lib-test from the same files.
-        if !out.contains(&d) {
+        // (Compared without `detail`: the rendered text may differ a little.)
+        let same = |o: &Diagnostic| {
+            (&o.path, o.start, o.end, o.severity, &o.code, &o.message)
+                == (&d.path, d.start, d.end, d.severity, &d.code, &d.message)
+        };
+        if !out.iter().any(same) {
             out.push(d);
         }
     }
@@ -238,6 +257,10 @@ fn to_diagnostic(m: CompilerMessage, workspace: &Path, kind: CheckKind) -> Optio
         source: kind.source(),
         code: m.code.map(|c| c.code),
         message,
+        detail: m
+            .rendered
+            .map(|r| r.trim_end().to_string())
+            .filter(|r| !r.is_empty()),
     })
 }
 
@@ -251,6 +274,9 @@ struct CargoMessage {
 #[derive(Deserialize)]
 struct CompilerMessage {
     message: String,
+    /// rustc's full human-readable output for this message.
+    #[serde(default)]
+    rendered: Option<String>,
     level: String,
     code: Option<Code>,
     spans: Vec<Span>,
@@ -322,6 +348,8 @@ not json at all
         assert_eq!(unused.severity, Severity::Warning);
         assert_eq!(unused.source, DiagnosticSource::Compiler);
         assert_eq!(unused.message, "unused variable: `also_unused`");
+        // The full text is kept for the detail view.
+        assert_eq!(unused.detail.as_deref(), Some("warning: unused variable"));
 
         let err = &ds[2];
         assert_eq!(err.severity, Severity::Error);

@@ -15,3 +15,7 @@ user. Work through unchecked items and tick them (`- [x]`) when done.
 - [x] support yaml lsp _(2026-12-13 01:29 UTC)_
 - [x] support searching in file with `:/` _(2026-12-13 02:10 UTC)_
 - [x] support sed statements in : _(2026-12-13 02:10 UTC)_
+- [x] i want to be able to tag a line in normal mode, that allows me to a comment. THese comments can be notes to a future self, todo items for you, or comments for a MR _(2026-12-13 22:18 UTC, in src/app.rs)_
+- [ ] I want to be able to go "back". I'm not a big fan of opening new buffers because I never manage them. My workflow is say I'm on foo.rs, and it has a struct where I `gd` to the definition that is in another file, I want to save my spot, go to the file, and maybe move around looking at the code, but go back to where I was _(2026-12-13 22:20 UTC, in crates/rim-term/src/hit.rs)_
+- [x] there is a visual bug around line 363 of app.rs (maybe otehrs) where the text has the 'disabled' affect, a littl greyer than normal. Some didgits in the line numbering also have this. scrolling down a bit clears it, but scrolling back up reinstates this bug _(2026-12-13 22:22 UTC, in src/app.rs)_
+- [x] the command cheat sheet is also not visible when the cursor is in the greyed out area of the visual bug. I would like a helper menu pop up when I type the first letter of a command that has more (for example z) and I can't remember what to do next, it give me the options (so M for collapse, R for expand, = for spelling) _(2026-12-13 22:28 UTC, in crates/rim-core/src/layout.rs)_

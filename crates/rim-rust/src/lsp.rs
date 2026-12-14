@@ -16,7 +16,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 
-use rim_core::{Diagnostic, DiagnosticSource, FileEdit, Location, Position, Severity, TextEdit};
+use rim_core::{
+    CompletionItem, Diagnostic, DiagnosticSource, FileEdit, InlayHint, Location, Position,
+    Severity, TextEdit,
+};
 use ropey::Rope;
 use serde_json::{Value, json};
 
@@ -75,6 +78,35 @@ impl Server {
                 "checkOnSave": false,
                 // Own target dir, so it never waits on rim's cargo lock.
                 "cargo": { "targetDir": true },
+                // Inferred types of `let` bindings (and closure / pattern
+                // bindings), nothing else: no parameter names, no chains.
+                "inlayHints": {
+                    "typeHints": { "enable": true, "hideNamedConstructor": true },
+                    "parameterHints": { "enable": false },
+                    "chainingHints": { "enable": false },
+                    "closingBraceHints": { "enable": false },
+                    "closureReturnTypeHints": { "enable": "never" },
+                    "lifetimeElisionHints": { "enable": "never" },
+                    "reborrowHints": { "enable": "never" },
+                    "bindingModeHints": { "enable": false },
+                    "discriminantHints": { "enable": "never" },
+                    "expressionAdjustmentHints": { "enable": "never" },
+                    "implicitDrops": { "enable": false },
+                    "rangeExclusiveHints": { "enable": false },
+                    "genericParameterHints": {
+                        "const": { "enable": false },
+                        "type": { "enable": false },
+                        "lifetime": { "enable": false },
+                    },
+                    "maxLength": 30,
+                },
+                // Plain names: no `(…)` placeholders or postfix snippets to
+                // tab through; auto-imports on.
+                "completion": {
+                    "callable": { "snippets": "none" },
+                    "postfix": { "enable": false },
+                    "autoimport": { "enable": true },
+                },
             }),
             Server::Yaml => json!({}),
         }
@@ -132,6 +164,26 @@ pub enum LspEvent {
     CodeActions(Vec<CodeAction>),
     /// The edits of a picked code action, ready to apply.
     CodeActionEdits(String, Vec<FileEdit>),
+    /// Type hints for the file at `path`, computed for buffer version
+    /// `version`; `None` if the request failed (e.g. the server was busy).
+    InlayHints {
+        path: PathBuf,
+        version: u64,
+        hints: Option<Vec<InlayHint>>,
+    },
+    /// The server's hints may have changed (it finished loading, say):
+    /// ask again.
+    InlayHintsStale,
+    /// Completion candidates for the word starting at `start` in `path`;
+    /// `incomplete`: there are more, ask again as typing goes on.
+    Completions {
+        path: PathBuf,
+        start: Position,
+        items: Vec<CompletionItem>,
+        incomplete: bool,
+    },
+    /// The other edits (auto-import) of a picked completion, for `path`.
+    CompletionEdits { path: PathBuf, edits: Vec<TextEdit> },
 }
 
 /// A code action (quick fix, refactoring) offered by the server.
@@ -142,7 +194,7 @@ pub struct CodeAction {
     raw: Value,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Pending {
     Initialize,
     Hover,
@@ -151,6 +203,12 @@ enum Pending {
     References,
     CodeActions,
     ResolveCodeAction,
+    /// Inlay hints for a file at a buffer version.
+    InlayHints(PathBuf, u64),
+    /// A picked completion's other edits, for a file.
+    ResolveCompletion(PathBuf),
+    /// Completions in a file, at a position (rim's columns).
+    Completion(PathBuf, Position),
 }
 
 /// A document the server has open.
@@ -237,6 +295,17 @@ impl Client {
                     "publishDiagnostics": { "relatedInformation": false },
                     "definition": { "linkSupport": true },
                     "references": {},
+                    "inlayHint": {},
+                    "completion": {
+                        // Plain text only; edits (auto-imports) come with
+                        // each item, not resolved later.
+                        "completionItem": {
+                            "snippetSupport": false,
+                            // Needed for auto-import suggestions.
+                            "resolveSupport": { "properties": ["additionalTextEdits"] },
+                        },
+                        "contextSupport": false,
+                    },
                     "codeAction": {
                         // Without literal support servers send bare commands.
                         "codeActionLiteralSupport": { "codeActionKind": { "valueSet": [
@@ -252,6 +321,7 @@ impl Client {
                 "workspace": {
                     "workspaceEdit": { "documentChanges": true },
                     "configuration": true,
+                    "inlayHint": { "refreshSupport": true },
                 },
             },
             "initializationOptions": server.init_options(),
@@ -319,6 +389,55 @@ impl Client {
         let mut params = self.position_params(path, pos);
         params["newName"] = json!(new_name);
         self.request("textDocument/rename", params, Pending::Rename)
+    }
+
+    /// Ask for the type hints of the whole file at `path`, as last synced
+    /// (buffer version `version`). Answered with [`LspEvent::InlayHints`].
+    pub fn inlay_hints(&mut self, path: &Path, version: u64) -> io::Result<()> {
+        let lines = self.open.get(path).map_or(0, |d| d.text.len_lines());
+        let params = json!({
+            "textDocument": { "uri": path_to_uri(path) },
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": lines, "character": 0 },
+            },
+        });
+        let pending = Pending::InlayHints(path.to_path_buf(), version);
+        self.request("textDocument/inlayHint", params, pending)
+    }
+
+    /// Ask for completions at `pos` in `path` (as last synced). Answered
+    /// with [`LspEvent::Completions`]; an earlier unanswered request is
+    /// forgotten.
+    pub fn completion(&mut self, path: &Path, pos: Position) -> io::Result<()> {
+        self.pending
+            .retain(|_, p| !matches!(p, Pending::Completion(..)));
+        let params = self.position_params(path, pos);
+        let pending = Pending::Completion(path.to_path_buf(), pos);
+        self.request("textDocument/completion", params, pending)
+    }
+
+    /// Ask for the other edits (auto-import) of a picked completion item:
+    /// `item` is its [`CompletionItem::resolve`] data. Answered with
+    /// [`LspEvent::CompletionEdits`].
+    pub fn resolve_completion(&mut self, path: &Path, item: &str) -> io::Result<()> {
+        let params: Value = serde_json::from_str(item).map_err(io::Error::other)?;
+        let pending = Pending::ResolveCompletion(path.to_path_buf());
+        self.request("completionItem/resolve", params, pending)
+    }
+
+    /// A completion request is still unanswered.
+    pub fn completion_pending(&self) -> bool {
+        self.pending
+            .values()
+            .any(|p| matches!(p, Pending::Completion(..)))
+    }
+
+    /// A type-hints request for `path` is still unanswered.
+    pub fn inlay_hints_pending(&self, path: &Path) -> bool {
+        self.pending
+            .values()
+            .any(|p| matches!(p, Pending::InlayHints(q, _) if q == path))
     }
 
     pub fn definition(&mut self, path: &Path, pos: Position) -> io::Result<()> {
@@ -427,6 +546,10 @@ impl Client {
             // A request from the server: answer so it doesn't wait on us.
             (Some(method), Some(id)) => {
                 let result = match method {
+                    "workspace/inlayHint/refresh" => {
+                        events.push(LspEvent::InlayHintsStale);
+                        Value::Null
+                    }
                     "workspace/configuration" => {
                         let settings = self.server.settings();
                         let items = msg["params"]["items"]
@@ -451,6 +574,15 @@ impl Client {
                 let Some(kind) = id.as_i64().and_then(|i| self.pending.remove(&i)) else {
                     return;
                 };
+                if let (Some(_), Pending::InlayHints(path, version)) = (msg.get("error"), &kind) {
+                    // Quietly: it's asked for all the time, and asked again.
+                    events.push(LspEvent::InlayHints {
+                        path: path.clone(),
+                        version: *version,
+                        hints: None,
+                    });
+                    return;
+                }
                 if let Some(err) = msg.get("error") {
                     let text = err["message"].as_str().unwrap_or("request failed");
                     events.push(LspEvent::Error(format!("{}: {text}", self.server.name())));
@@ -488,6 +620,37 @@ impl Client {
                     }
                     Pending::ResolveCodeAction => {
                         events.push(self.code_action_event(result));
+                    }
+                    Pending::Completion(path, pos) => {
+                        events.push(self.completions(path, pos, result));
+                    }
+                    Pending::ResolveCompletion(path) => {
+                        let mut texts = Texts::new(self);
+                        let edits: Vec<TextEdit> = result["additionalTextEdits"]
+                            .as_array()
+                            .map(|edits| {
+                                edits
+                                    .iter()
+                                    .filter_map(text_edit)
+                                    .map(|mut e| {
+                                        e.start = texts.rim_position(&path, e.start);
+                                        e.end = texts.rim_position(&path, e.end);
+                                        e
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if !edits.is_empty() {
+                            events.push(LspEvent::CompletionEdits { path, edits });
+                        }
+                    }
+                    Pending::InlayHints(path, version) => {
+                        let hints = self.inlay_hints_of(&path, result);
+                        events.push(LspEvent::InlayHints {
+                            path,
+                            version,
+                            hints: Some(hints),
+                        });
                     }
                 }
             }
@@ -554,6 +717,7 @@ impl Client {
             source,
             code,
             message: d["message"].as_str()?.to_string(),
+            detail: None,
         })
     }
 
@@ -563,6 +727,111 @@ impl Client {
             "textDocument": { "uri": path_to_uri(path) },
             "position": { "line": pos.line, "character": pos.col },
         })
+    }
+
+    /// A `completion` result (a list, or just its items) asked for at `pos`.
+    fn completions(&self, path: PathBuf, pos: Position, result: &Value) -> LspEvent {
+        let (items, incomplete) = match result {
+            Value::Array(items) => (items.as_slice(), false),
+            Value::Object(_) => (
+                result["items"].as_array().map_or(&[][..], Vec::as_slice),
+                result["isIncomplete"].as_bool().unwrap_or(false),
+            ),
+            _ => (&[][..], false),
+        };
+        let mut texts = Texts::new(self);
+        // The word starts where the server's edit does (else at the
+        // identifier before `pos`).
+        let mut start = None;
+        let items = items
+            .iter()
+            .filter_map(|item| {
+                let label = item["label"].as_str()?.to_string();
+                let snippet = item["insertTextFormat"].as_u64() == Some(2);
+                let edit = &item["textEdit"];
+                let mut insert = edit["newText"]
+                    .as_str()
+                    .or_else(|| item["insertText"].as_str())
+                    .unwrap_or(&label)
+                    .to_string();
+                if snippet {
+                    insert = strip_snippet(&insert);
+                }
+                if let Some(at) = lsp_position(&edit["range"]["start"]) {
+                    start.get_or_insert(texts.rim_position(&path, at));
+                }
+                let extra_edits = item["additionalTextEdits"]
+                    .as_array()
+                    .map(|edits| {
+                        edits
+                            .iter()
+                            .filter_map(text_edit)
+                            .map(|mut e| {
+                                e.start = texts.rim_position(&path, e.start);
+                                e.end = texts.rim_position(&path, e.end);
+                                e
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some(CompletionItem {
+                    filter: item["filterText"].as_str().unwrap_or(&label).to_string(),
+                    sort: item["sortText"].as_str().unwrap_or(&label).to_string(),
+                    kind: completion_kind(item["kind"].as_u64()),
+                    detail: item["detail"].as_str().map(String::from),
+                    label,
+                    insert,
+                    resolve: item.get("data").map(|_| item.to_string()),
+                    extra_edits,
+                })
+            })
+            .collect();
+        let start = start.unwrap_or_else(|| {
+            let line = self
+                .line(&path, pos.line)
+                .map(|l| l.to_string())
+                .unwrap_or_default();
+            let chars: Vec<char> = line.chars().take(pos.col).collect();
+            let col = chars
+                .iter()
+                .rposition(|c| !(c.is_alphanumeric() || *c == '_'))
+                .map_or(0, |i| i + 1);
+            Position::new(pos.line, col)
+        });
+        LspEvent::Completions {
+            path,
+            start,
+            items,
+            incomplete,
+        }
+    }
+
+    /// The type hints in an `inlayHint` result, with rim's columns.
+    fn inlay_hints_of(&self, path: &Path, result: &Value) -> Vec<InlayHint> {
+        const TYPE: u64 = 1;
+        let Some(items) = result.as_array() else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            // No kind means the server didn't say; rim only asks for types.
+            .filter(|h| h["kind"].as_u64().is_none_or(|k| k == TYPE))
+            .filter_map(|h| {
+                let pos = self.rim_position(path, lsp_position(&h["position"])?);
+                let label = inlay_label(&h["label"])?;
+                let pad = |key: &str| {
+                    if h[key].as_bool() == Some(true) {
+                        " "
+                    } else {
+                        ""
+                    }
+                };
+                Some(InlayHint {
+                    pos,
+                    label: format!("{}{label}{}", pad("paddingLeft"), pad("paddingRight")),
+                })
+            })
+            .collect()
     }
 
     /// rim's char column to the server's column.
@@ -807,6 +1076,84 @@ fn full_text(text: &Rope) -> String {
 }
 
 /// Markdown from any of the hover content shapes.
+/// Short name for an LSP `CompletionItemKind`.
+fn completion_kind(kind: Option<u64>) -> &'static str {
+    match kind {
+        Some(2) => "method",
+        Some(3) => "fn",
+        Some(4) => "new",
+        Some(5) => "field",
+        Some(6) => "let",
+        Some(7) => "class",
+        Some(8) => "trait",
+        Some(9) => "mod",
+        Some(10) => "prop",
+        Some(13) => "enum",
+        Some(14) => "keyword",
+        Some(15) => "snippet",
+        Some(17) => "file",
+        Some(20) => "variant",
+        Some(21) => "const",
+        Some(22) => "struct",
+        Some(23) => "event",
+        Some(24) => "op",
+        Some(25) => "type",
+        _ => "",
+    }
+}
+
+/// Snippet syntax to plain text: `$1`, `$0` go; `${1:x}` becomes `x`.
+fn strip_snippet(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend(chars.next()),
+            '$' if chars.peek() == Some(&'{') => {
+                chars.next();
+                // Skip the tab stop number and `:`, keep the placeholder.
+                while chars.peek().is_some_and(char::is_ascii_digit) {
+                    chars.next();
+                }
+                if chars.peek() == Some(&':') {
+                    chars.next();
+                }
+                let mut depth = 1;
+                for c in chars.by_ref() {
+                    match c {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    out.push(c);
+                }
+            }
+            '$' if chars.peek().is_some_and(char::is_ascii_digit) => {
+                while chars.peek().is_some_and(char::is_ascii_digit) {
+                    chars.next();
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// An inlay hint's label: a string, or parts whose values are joined.
+fn inlay_label(label: &Value) -> Option<String> {
+    let text = match label {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts.iter().filter_map(|p| p["value"].as_str()).collect(),
+        _ => return None,
+    };
+    (!text.is_empty()).then_some(text)
+}
+
 fn hover_text(result: &Value) -> Option<String> {
     let contents = result.get("contents")?;
     let piece = |v: &Value| match v {
@@ -949,6 +1296,62 @@ mod tests {
         assert_eq!(read_message(&mut r).unwrap(), json!({"jsonrpc": "2.0"}));
         assert_eq!(read_message(&mut r).unwrap(), json!({}));
         assert!(read_message(&mut r).is_none());
+    }
+
+    #[test]
+    fn snippets_become_plain_text() {
+        assert_eq!(strip_snippet("foo(${1:a}, ${2:b})$0"), "foo(a, b)");
+        assert_eq!(strip_snippet("vec![$0]"), "vec![]");
+        assert_eq!(strip_snippet("a\\$b"), "a$b");
+    }
+
+    #[test]
+    fn completions_with_auto_import() {
+        let client = offline_client(&[("/a.rs", "fn f() {\n    let m = HashM\n}\n")]);
+        let result = json!({"isIncomplete": true, "items": [{
+            "label": "HashMap", "kind": 22, "detail": "std::collections::HashMap",
+            "sortText": "7fff",
+            "textEdit": {"range": {"start": {"line": 1, "character": 12},
+                                   "end": {"line": 1, "character": 17}}, "newText": "HashMap"},
+            "additionalTextEdits": [{"range": {"start": {"line": 0, "character": 0},
+                                               "end": {"line": 0, "character": 0}},
+                                     "newText": "use std::collections::HashMap;\n\n"}],
+        }]});
+        let LspEvent::Completions {
+            start,
+            items,
+            incomplete,
+            ..
+        } = client.completions(PathBuf::from("/a.rs"), Position::new(1, 17), &result)
+        else {
+            panic!("not completions");
+        };
+        assert_eq!(start, Position::new(1, 12));
+        assert!(incomplete);
+        assert_eq!(items[0].kind, "struct");
+        assert_eq!(items[0].insert, "HashMap");
+        assert_eq!(items[0].extra_edits.len(), 1);
+    }
+
+    #[test]
+    fn inlay_hints_become_type_labels() {
+        let client = offline_client(&[("/a.rs", "fn f() {\n    let é😀 = parse();\n}\n")]);
+        let result = json!([
+            // After `é😀`: UTF-16 column 8 + 1 + 2 = 11 is char 10.
+            {"position": {"line": 1, "character": 11}, "label": ": u32", "kind": 1},
+            {"position": {"line": 1, "character": 14}, "label": "s:", "kind": 2},
+            {"position": {"line": 0, "character": 3}, "label": [{"value": ": "}, {"value": "Vec<u8>"}],
+             "paddingRight": true},
+        ]);
+        let hints = client.inlay_hints_of(Path::new("/a.rs"), &result);
+        let got: Vec<_> = hints.iter().map(|h| (h.pos, h.label.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                (Position::new(1, 10), ": u32"),
+                (Position::new(0, 3), ": Vec<u8> ")
+            ]
+        );
     }
 
     #[test]

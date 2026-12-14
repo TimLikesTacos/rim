@@ -7,7 +7,8 @@
 //! popup lists them. Ctrl-arrows move between splits, tree and problems.
 //!
 //! File tree: Ctrl-b opens/focuses/closes it, Ctrl-l / Esc go back to the
-//! text (Ctrl-h is avoided: terminals send it as Backspace). In the tree: j/k move, l/Enter open, h collapse, r refresh, q close.
+//! text (Ctrl-h is avoided: terminals send it as Backspace). In the tree: j/k move, l/Enter open, h collapse, a new, r rename,
+//! c copy, d delete (each fills in a `:` command to confirm), R refresh, q close.
 //!
 //! Hover docs (`K`): `K` again focuses them; then j/k, Ctrl-d/u, g/G
 //! scroll and Esc/q/K close (see [`Keymap::popup_key`]).
@@ -50,6 +51,8 @@ pub const LEADER_KEYS: &[(char, &str)] = &[
     ('f', "find file"),
     ('e', "file tree"),
     ('p', "problems"),
+    ('d', "problem details (full error)"),
+    ('i', "type hints on/off"),
     ('r', "rename symbol"),
     ('/', "search project"),
     ('a', "code actions"),
@@ -58,13 +61,68 @@ pub const LEADER_KEYS: &[(char, &str)] = &[
     ('t', "run tests"),
     ('w', "watch on/off"),
     ('s', "save all"),
+    ('n', "note on this line"),
     ('?', "all keys and commands"),
+];
+
+/// Prefix key + key, shown when a prefix is typed and then nothing for a
+/// moment (see [`Keymap::prefix_pending`]). Keep in step with the prefix
+/// match in [`Keymap::handle`].
+pub const PREFIX_KEYS: &[(char, &[(&str, &str)])] = &[
+    (
+        'g',
+        &[
+            ("g", "first line ({n}gg: line n)"),
+            ("d", "go to definition"),
+            ("r", "find references"),
+        ],
+    ),
+    (
+        'z',
+        &[
+            ("a", "fold / unfold the block"),
+            ("c", "fold the block"),
+            ("o", "unfold the block"),
+            ("M", "fold every block"),
+            ("R", "unfold everything"),
+            ("=", "spelling suggestions"),
+            ("g", "add the word to your words"),
+        ],
+    ),
+    (
+        ']',
+        &[
+            ("d", "next diagnostic in this file"),
+            ("e", "next error or failing test"),
+            ("q", "next search result / reference"),
+            ("s", "next misspelled word"),
+            ("n", "next note"),
+        ],
+    ),
+    (
+        '[',
+        &[
+            ("d", "previous diagnostic in this file"),
+            ("e", "previous error or failing test"),
+            ("q", "previous search result / reference"),
+            ("s", "previous misspelled word"),
+            ("n", "previous note"),
+        ],
+    ),
 ];
 
 impl Keymap {
     /// Waiting for the key after Space?
     pub fn leader_pending(&self) -> bool {
         self.leader
+    }
+
+    /// A prefix key (`g`, `z`, `]`, `[`) typed and waiting for its second
+    /// key, with no operator pending. The app shows [`PREFIX_KEYS`] for it
+    /// if nothing else is typed for a moment.
+    pub fn prefix_pending(&self) -> Option<char> {
+        self.prefix
+            .filter(|c| self.operator.is_none() && PREFIX_KEYS.iter().any(|(p, _)| p == c))
     }
 
     /// Keys for an open popup, looked at before everything else. `Some`
@@ -245,6 +303,8 @@ impl Keymap {
                 ('[', 'q') => self.counted(LocationPrev),
                 (']', 's') => self.counted(NextMisspelling),
                 ('[', 's') => self.counted(PrevMisspelling),
+                (']', 'n') => self.counted(NextNote),
+                ('[', 'n') => self.counted(PrevNote),
                 // Folds and spelling, like vim.
                 ('z', c) if !visual && self.operator.is_none() => {
                     self.reset();
@@ -387,7 +447,11 @@ impl Keymap {
                 self.prefix = Some('g');
                 return Outcome::None;
             }
-            KeyCode::Char('r') => TreeRefresh,
+            KeyCode::Char('R') => TreeRefresh,
+            KeyCode::Char('a') => TreeFileOp(rim_core::TreeFileOp::Add),
+            KeyCode::Char('r') => TreeFileOp(rim_core::TreeFileOp::Rename),
+            KeyCode::Char('c') => TreeFileOp(rim_core::TreeFileOp::Copy),
+            KeyCode::Char('d') => TreeFileOp(rim_core::TreeFileOp::Delete),
             KeyCode::Char('/') => FindStart,
             KeyCode::Char('q') => ToggleTree,
             KeyCode::Char(':') => SetMode(Mode::Command),
@@ -414,6 +478,7 @@ impl Keymap {
             KeyCode::Char('j') | KeyCode::Down => ProblemsMove(1),
             KeyCode::Char('k') | KeyCode::Up => ProblemsMove(-1),
             KeyCode::Char('l') | KeyCode::Enter => ProblemsOpen,
+            KeyCode::Char('K') => ShowProblemDetail,
             KeyCode::Char('G') => ProblemsLast,
             KeyCode::Char('g') if prefix == Some('g') => ProblemsFirst,
             KeyCode::Char('g') => {
@@ -443,6 +508,8 @@ impl Keymap {
             'f' => one(FindStart),
             'e' => one(ToggleTree),
             'p' => one(ToggleProblems),
+            'd' => one(ShowProblemDetail),
+            'i' => one(ToggleInlayHints),
             'r' => Outcome::Submit("rename".into()),
             '/' => one(CommandPrefill("search ".into())),
             'a' => Outcome::Submit("actions".into()),
@@ -451,6 +518,7 @@ impl Keymap {
             't' => Outcome::Submit("test".into()),
             'w' => Outcome::Submit("watch".into()),
             's' => Outcome::Submit("wa".into()),
+            'n' => one(EditNote),
             '?' => Outcome::Submit("keys".into()),
             _ => Outcome::None,
         }
@@ -729,6 +797,16 @@ mod tests {
         assert_eq!(keys(Mode::Tree, "l"), vec![TreeOpen]);
         assert_eq!(keys(Mode::Tree, "h"), vec![TreeCollapse]);
         assert_eq!(keys(Mode::Tree, "q"), vec![ToggleTree]);
+        assert_eq!(keys(Mode::Tree, "R"), vec![TreeRefresh]);
+        assert_eq!(keys(Mode::Problems, "K"), vec![ShowProblemDetail]);
+        assert_eq!(
+            keys(Mode::Tree, "r"),
+            vec![TreeFileOp(rim_core::TreeFileOp::Rename)]
+        );
+        assert_eq!(
+            keys(Mode::Tree, "d"),
+            vec![TreeFileOp(rim_core::TreeFileOp::Delete)]
+        );
         assert_eq!(keys(Mode::Tree, "/"), vec![FindStart]);
         assert_eq!(keys(Mode::Find, "j"), vec![FindInput('j')]);
         assert_eq!(keys(Mode::Problems, "j"), vec![ProblemsMove(1)]);
@@ -740,6 +818,48 @@ mod tests {
             panic!()
         };
         assert_eq!(a, vec![ToggleTree]);
+    }
+
+    #[test]
+    fn prefix_hints_list_real_keys() {
+        // Every hint is a working key: an action or a command, never nothing.
+        for (prefix, items) in PREFIX_KEYS {
+            for (k, _) in *items {
+                let mut km = Keymap::default();
+                let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+                km.handle(Mode::Normal, key(*prefix), "");
+                assert_eq!(km.prefix_pending(), Some(*prefix));
+                let c = k.chars().next().unwrap();
+                let done = match km.handle(Mode::Normal, key(c), "") {
+                    Outcome::Actions(a) => !a.is_empty(),
+                    Outcome::Submit(_) => true,
+                    _ => false,
+                };
+                assert!(done, "{prefix}{k} does nothing");
+                assert_eq!(km.prefix_pending(), None);
+            }
+        }
+        // Not after an operator (`dg` waits for `g`, but `dgd` isn't a thing),
+        // and not for `r` (replace takes any char).
+        let mut km = Keymap::default();
+        km.handle(
+            Mode::Normal,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            "",
+        );
+        km.handle(
+            Mode::Normal,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+            "",
+        );
+        assert_eq!(km.prefix_pending(), None);
+        let mut km = Keymap::default();
+        km.handle(
+            Mode::Normal,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+            "",
+        );
+        assert_eq!(km.prefix_pending(), None);
     }
 
     #[test]
