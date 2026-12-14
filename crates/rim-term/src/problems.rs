@@ -18,7 +18,7 @@ pub fn draw(frame: &mut Frame, area: Rect, editor: &Editor) {
 
     let title = format!(" PROBLEMS ({}) ", list.len());
     let hint = if focused {
-        "Enter: jump  q: close  Esc: back "
+        "Enter: jump  K: details  q: close  Esc: back "
     } else {
         "Ctrl-e: focus "
     };

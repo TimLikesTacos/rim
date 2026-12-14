@@ -141,6 +141,14 @@ fn failure(name: &str, block: &[&str], root: &Path) -> Diagnostic {
     } else {
         format!("{name}: {detail}")
     };
+    // All of it for the detail view: the panic line, message and notes.
+    let full = block
+        .iter()
+        .map(|l| l.trim_end())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string();
     let (path, line, col) = location.unwrap_or_else(|| (root.to_path_buf(), 0, 0));
     Diagnostic {
         path,
@@ -150,6 +158,7 @@ fn failure(name: &str, block: &[&str], root: &Path) -> Diagnostic {
         source: DiagnosticSource::Test,
         code: Some(name.to_string()),
         message,
+        detail: Some(full).filter(|f| !f.is_empty()),
     }
 }
 

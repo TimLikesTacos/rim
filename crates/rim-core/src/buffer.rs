@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use ropey::Rope;
 
 use crate::fold::Folds;
+use crate::inlay::{InlayHint, Inlays};
+use crate::note::Notes;
 
 /// Zero-based line and *char* column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Hash)]
@@ -38,6 +40,10 @@ pub struct Buffer {
     version: u64,
     /// Closed folds; they follow edits (see [`Folds`]).
     folds: Folds,
+    /// Notes on lines; they follow edits too (see [`Notes`]).
+    notes: Notes,
+    /// Inlay hints (inferred types); they follow edits until refreshed.
+    inlays: Inlays,
 }
 
 impl Buffer {
@@ -55,6 +61,8 @@ impl Buffer {
             dirty: false,
             version: next_version(),
             folds: Folds::default(),
+            notes: Notes::default(),
+            inlays: Inlays::default(),
         }
     }
 
@@ -109,6 +117,11 @@ impl Buffer {
 
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// The file moved (or, with `None`, was deleted): the text stays as is.
+    pub fn set_path(&mut self, path: Option<PathBuf>) {
+        self.path = path.map(|p| absolute(&p));
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -202,19 +215,25 @@ impl Buffer {
         let at_line_end = pos.col == self.line_len(pos.line);
         self.text.insert(idx, s);
         let added = self.line_count() - before;
-        if !self.folds.is_empty() {
-            let breaks = |c: Option<char>| matches!(c, Some('\n' | '\r'));
-            if added == 0 {
-                self.folds.edit_line(pos.line);
-            } else if pos.col == 0 && breaks(s.chars().last()) {
-                // Whole lines in front of this one.
-                self.folds.insert_lines(pos.line, added);
-            } else if at_line_end && breaks(s.chars().next()) {
-                // Whole lines after this one.
-                self.folds.insert_lines(pos.line + 1, added);
-            } else {
-                self.folds.replace_lines(pos.line, pos.line, added as isize);
-            }
+        let breaks = |c: Option<char>| matches!(c, Some('\n' | '\r'));
+        if added == 0 {
+            self.folds.edit_line(pos.line);
+            self.inlays.insert_chars(pos, s.chars().count());
+        } else if pos.col == 0 && breaks(s.chars().last()) {
+            // Whole lines in front of this one.
+            self.folds.insert_lines(pos.line, added);
+            self.notes.insert_lines(pos.line, added);
+            self.inlays.insert_lines(pos.line, added);
+        } else if at_line_end && breaks(s.chars().next()) {
+            // Whole lines after this one.
+            self.folds.insert_lines(pos.line + 1, added);
+            self.notes.insert_lines(pos.line + 1, added);
+            self.inlays.insert_lines(pos.line + 1, added);
+        } else {
+            self.folds.replace_lines(pos.line, pos.line, added as isize);
+            self.notes.replace_lines(pos.line, pos.line, added as isize);
+            self.inlays
+                .replace_lines(pos.line, pos.line, added as isize);
         }
         self.touch();
     }
@@ -229,11 +248,16 @@ impl Buffer {
             self.text.remove(a..b);
             if start.line == end.line {
                 self.folds.edit_line(start.line);
+                self.inlays.delete_chars(start.line, start.col, end.col);
             } else if start.col == 0 && end.col == 0 {
                 self.folds.remove_lines(start.line, end.line - 1);
+                self.notes.remove_lines(start.line, end.line - 1);
+                self.inlays.remove_lines(start.line, end.line - 1);
             } else {
                 let delta = start.line as isize - end.line as isize;
                 self.folds.replace_lines(start.line, end.line, delta);
+                self.notes.replace_lines(start.line, end.line, delta);
+                self.inlays.replace_lines(start.line, end.line, delta);
             }
             self.touch();
         }
@@ -264,12 +288,16 @@ impl Buffer {
         if start < end {
             self.text.remove(start..end);
             self.folds.remove_lines(first, last);
+            self.notes.remove_lines(first, last);
+            self.inlays.remove_lines(first, last);
             self.touch();
         }
     }
 
     /// Replace the whole text (used by undo/redo). Counts as an edit.
     pub(crate) fn restore(&mut self, text: Rope) {
+        self.notes.retarget(&self.text, &text);
+        self.inlays.clear();
         self.text = text;
         self.touch();
     }
@@ -280,6 +308,24 @@ impl Buffer {
         self.folds.validate(&self.text);
     }
 
+    /// Inlay hints (see [`Inlays`]).
+    pub fn inlays(&self) -> &Inlays {
+        &self.inlays
+    }
+
+    /// Fresh hints, computed for buffer version `version`. Ignored if the
+    /// text changed since (the old ones keep following edits meanwhile).
+    pub fn set_inlays(&mut self, hints: Vec<InlayHint>, version: u64) {
+        if version == self.version {
+            self.inlays = Inlays::new(hints, version);
+        }
+    }
+
+    /// Ask for fresh hints even though the text didn't change.
+    pub fn invalidate_inlays(&mut self) {
+        self.inlays.mark_stale();
+    }
+
     /// Closed folds.
     pub fn folds(&self) -> &Folds {
         &self.folds
@@ -287,6 +333,15 @@ impl Buffer {
 
     pub fn folds_mut(&mut self) -> &mut Folds {
         &mut self.folds
+    }
+
+    /// Notes on lines.
+    pub fn notes(&self) -> &Notes {
+        &self.notes
+    }
+
+    pub fn notes_mut(&mut self) -> &mut Notes {
+        &mut self.notes
     }
 }
 

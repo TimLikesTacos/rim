@@ -438,6 +438,7 @@ fn diag(path: &str, line: usize, col: usize, sev: Severity, msg: &str) -> Diagno
         source: DiagnosticSource::Compiler,
         code: None,
         message: msg.into(),
+        detail: None,
     }
 }
 
@@ -726,6 +727,7 @@ fn problems_panel_sorts_and_jumps() {
         source,
         code: None,
         message: format!("{file}:{line}"),
+        detail: None,
     };
     e.diagnostics = vec![
         d("a.rs", 0, Severity::Warning, DiagnosticSource::Clippy),
@@ -897,6 +899,7 @@ fn next_error_cycles_across_files() {
         source,
         code: None,
         message: format!("{file}:{line}"),
+        detail: None,
     };
     e.diagnostics = vec![
         d("b.rs", 1, Severity::Error, DiagnosticSource::Test),
@@ -1102,4 +1105,76 @@ fn misspelling_navigation_and_fix() {
     assert_eq!(text(&e), "// teh cat\n// a dog");
     e.apply(Action::Undo);
     assert_eq!(text(&e), "// teh cat\n// a dgo");
+}
+
+#[test]
+fn problem_detail_shows_full_text_of_cursor_line() {
+    let mut ed = ed("fn a() {}\nfn b() {}\n");
+    ed.buffer.set_path(Some(PathBuf::from("/ws/src/a.rs")));
+    ed.apply(Action::ShowProblemDetail);
+    assert_eq!(ed.message.as_ref().unwrap().text, "no problem on this line");
+    let mut d = diag("/ws/src/a.rs", 1, 0, Severity::Error, "mismatched types");
+    d.code = Some("E0308".into());
+    d.detail = Some("error[E0308]: mismatched types\n --> src/a.rs:2:1".into());
+    ed.diagnostics.push(d);
+    ed.cursor = Position::new(1, 3);
+    ed.apply(Action::ShowProblemDetail);
+    let popup = ed.popup.as_ref().expect("detail popup");
+    assert_eq!(popup.kind, PopupKind::Detail);
+    assert_eq!(popup.title, "rustc E0308");
+    assert_eq!(popup.lines.len(), 2);
+    assert!(popup.focused);
+}
+
+#[test]
+fn accepting_a_completion_replaces_the_word_and_imports() {
+    use crate::completion::CompletionItem;
+    let mut e = ed("fn f() {\n    s.tr\n}");
+    e.apply(Action::Move(Motion::GotoLine(1)));
+    e.apply(Action::Move(Motion::LineEnd));
+    e.apply(Action::SetMode(Mode::Insert));
+    e.cursor = Position::new(1, 8);
+    let item = |label: &str, extra: Vec<crate::textedit::TextEdit>| CompletionItem {
+        label: label.into(),
+        kind: "method",
+        detail: None,
+        filter: label.into(),
+        sort: label.into(),
+        insert: label.into(),
+        extra_edits: extra,
+        resolve: None,
+    };
+    let import = crate::textedit::TextEdit {
+        start: Position::new(0, 0),
+        end: Position::new(0, 0),
+        new_text: "use x::Trim;\n".into(),
+    };
+    let (start, word) = e.word_before_cursor();
+    assert_eq!((start, word.as_str()), (Position::new(1, 6), "tr"));
+    e.show_completions(
+        start,
+        vec![item("len", vec![]), item("trim", vec![import])],
+        false,
+    );
+    // Prefix matches first.
+    assert_eq!(
+        e.completion
+            .as_ref()
+            .unwrap()
+            .selected_item()
+            .unwrap()
+            .label,
+        "trim"
+    );
+    e.apply(Action::InsertChar('i'));
+    assert_eq!(e.completion.as_ref().unwrap().shown.len(), 1);
+    e.apply(Action::CompletionAccept);
+    assert_eq!(text(&e), "use x::Trim;\nfn f() {\n    s.trim\n}");
+    assert_eq!(e.cursor, Position::new(2, 10));
+    assert!(e.completion.is_none());
+    // Typing on past the word (a space) closes a list.
+    e.show_completions(Position::new(2, 6), vec![item("trim", vec![])], false);
+    assert!(e.completion.is_some());
+    e.apply(Action::InsertChar(' '));
+    assert!(e.completion.is_none());
 }

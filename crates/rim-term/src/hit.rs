@@ -83,7 +83,8 @@ pub fn hit_test(screen: Rect, editor: &Editor, x: u16, y: u16) -> Hit {
         let gutter = gutter_width(editor, buf);
         let vcol = (x - view.text.x).saturating_sub(gutter) as usize + view_hscroll(editor, &view);
         let tab = editor.config.editor.tab_width.max(1);
-        let col = text::col_at_visual(&buf.line_string(line), vcol, tab);
+        let inlays = crate::line_inlays(editor, &view, line);
+        let col = text::col_at_visual_with(&buf.line_string(line), vcol, tab, inlays);
         return Hit::Text {
             view: view.id,
             pos: Position::new(line, col),

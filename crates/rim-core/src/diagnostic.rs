@@ -11,6 +11,8 @@ pub enum DiagnosticSource {
     Test,
     /// yaml-language-server (syntax and schema errors in YAML files).
     Yaml,
+    /// rustfmt couldn't parse the file (shown at once on save, before cargo).
+    Rustfmt,
 }
 
 impl DiagnosticSource {
@@ -21,6 +23,7 @@ impl DiagnosticSource {
             DiagnosticSource::Clippy => "clippy",
             DiagnosticSource::Test => "test",
             DiagnosticSource::Yaml => "yaml",
+            DiagnosticSource::Rustfmt => "rustfmt",
         }
     }
 }
@@ -54,4 +57,8 @@ pub struct Diagnostic {
     /// Lint / error code, e.g. `E0308`, `unused_variables`, `clippy::needless_return`.
     pub code: Option<String>,
     pub message: String,
+    /// The full text, when there's more than `message`: rustc's rendered
+    /// error (code snippet, notes, help), a failing test's output. Shown
+    /// with `Space d` / `K` in the problems panel.
+    pub detail: Option<String>,
 }

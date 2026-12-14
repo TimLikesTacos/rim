@@ -1,8 +1,10 @@
 //! rim-term: draws an `Editor` with ratatui. Read-only over editor state.
 
+mod completion;
 mod diagnostics;
 mod hit;
 mod locations;
+mod out;
 mod popup;
 mod problems;
 mod status;
@@ -11,35 +13,41 @@ mod text;
 pub mod theme;
 mod tree;
 
-use ratatui::DefaultTerminal;
 use ratatui::Frame;
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use std::collections::HashMap;
 
 use rim_core::{
-    Area, Buffer, Diagnostic, Editor, HighlightSpan, Misspelling, Mode, Position, ViewInfo,
+    Area, Buffer, Diagnostic, Editor, HighlightSpan, InlayHint, Misspelling, Mode, Position,
+    ViewInfo,
 };
 
 pub use hit::{Hit, hit_test};
 pub use popup::rows as popup_rows;
 pub use text::{hscroll, visual_col};
 
-/// Enter raw mode + alternate screen. Installs a panic hook that restores the terminal.
-/// Also turns on mouse reporting, and makes sure a panic turns it off again.
-pub fn init() -> DefaultTerminal {
-    let terminal = ratatui::init();
-    let _ = execute!(std::io::stdout(), EnableMouseCapture);
+/// The terminal rim draws on (see [`out`] for why not plain stdout).
+pub type Term = Terminal<CrosstermBackend<out::Out>>;
+
+/// Enter raw mode + alternate screen with mouse reporting on. Installs a
+/// panic hook that restores the terminal.
+pub fn init() -> Term {
+    let _ = enable_raw_mode();
+    let _ = execute!(std::io::stdout(), EnterAlternateScreen, EnableMouseCapture);
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = execute!(std::io::stdout(), DisableMouseCapture);
+        restore();
         previous(info);
     }));
-    terminal
+    Terminal::new(CrosstermBackend::new(out::Out::default())).expect("terminal size")
 }
 
 pub fn restore() {
@@ -191,6 +199,9 @@ pub fn draw_with_selection(
     }
     status::draw_status(frame, r.status, editor, status::spinner_now());
     status::draw_bottom(frame, r.command, editor);
+    if let Some(c) = &editor.completion {
+        completion::draw(frame, &r, editor, c);
+    }
     if let Some(p) = &editor.popup {
         popup::draw(frame, &r, editor, p);
     }
@@ -218,6 +229,7 @@ fn gutter(
 ) -> Vec<Span<'static>> {
     let sign = match diagnostics::sign(diags, line_idx) {
         Some((c, style)) => Span::styled(c.to_string(), style),
+        None if buf.notes().at(line_idx).is_some() => Span::styled("N", theme::note_sign()),
         None => Span::raw(" "),
     };
     let width = number_width(editor, buf);
@@ -259,7 +271,22 @@ pub fn view_hscroll(editor: &Editor, view: &ViewInfo) -> usize {
         view.cursor.col,
         tab,
         text_w,
+        line_inlays(editor, view, view.cursor.line),
     )
+}
+
+/// The inlay hints shown on `line` of `view`: none when they're off, and
+/// none on the line being typed on (they'd sit in the way until refreshed).
+pub(crate) fn line_inlays<'a>(
+    editor: &Editor,
+    view: &ViewInfo<'a>,
+    line: usize,
+) -> &'a [InlayHint] {
+    let typing = view.active && editor.mode == Mode::Insert && line == view.cursor.line;
+    if !editor.inlay_hints || typing {
+        return &[];
+    }
+    view.buffer.inlays().on_line(line)
 }
 
 fn draw_view(
@@ -340,7 +367,14 @@ fn draw_view(
             underlines,
             selection: text::selection_range(selection, linewise, line_idx, line_len),
             marker,
-            eol: diagnostics::eol_message(&diags, line_idx),
+            // A note was written on purpose: it beats a diagnostic, whose
+            // sign and underline still show.
+            inlays: line_inlays(editor, view, line_idx),
+            eol: buf
+                .notes()
+                .at(line_idx)
+                .map(|n| (format!("note: {}", n.text), theme::note()))
+                .or_else(|| diagnostics::eol_message(&diags, line_idx)),
         };
         let mut spans = gutter(editor, buf, view.cursor.line, &diags, line_idx);
         spans.extend(text::render_line(&line, tab, hscroll, text_w, &deco));
@@ -359,15 +393,23 @@ fn draw_view(
     {
         return;
     }
-    let folds = buf.folds();
+    if let Some(row) = cursor_row(view, area.height) {
+        let inlays = line_inlays(editor, view, view.cursor.line);
+        let vcol = text::visual_col_with(&cursor_line, view.cursor.col, tab, inlays) - hscroll;
+        let x = (area.x + gutter_w + vcol as u16).min(area.right().saturating_sub(1));
+        frame.set_cursor_position((x, area.y + row));
+    }
+}
+
+/// The cursor's row in its view's text area, `height` rows tall, or None
+/// when it's scrolled out of sight. A closed fold takes one row, so this
+/// isn't simply `cursor.line - scroll`.
+pub(crate) fn cursor_row(view: &ViewInfo, height: u16) -> Option<u16> {
+    let folds = view.buffer.folds();
     let top = folds.skip_up(view.scroll);
     let row = (view.cursor.line >= top)
-        .then(|| folds.visible_count(top, view.cursor.line).saturating_sub(1));
-    if let Some(row) = row.filter(|&r| r < area.height as usize) {
-        let vcol = text::visual_col(&cursor_line, view.cursor.col, tab) - hscroll;
-        let x = (area.x + gutter_w + vcol as u16).min(area.right().saturating_sub(1));
-        frame.set_cursor_position((x, area.y + row as u16));
-    }
+        .then(|| folds.visible_count(top, view.cursor.line).saturating_sub(1))?;
+    (row < height as usize).then_some(row as u16)
 }
 
 #[cfg(test)]
@@ -407,6 +449,7 @@ mod tests {
             source,
             code: None,
             message: message.into(),
+            detail: None,
         }
     }
 

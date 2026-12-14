@@ -35,6 +35,12 @@ pub enum Command {
     Keys(Option<String>),
     /// Spell checking (`:spell`, `:spell fix`, `:spell add [word]`).
     Spell(SpellCommand),
+    /// File operations (the tree's a / r / c / d). Paths are as typed;
+    /// relative ones are under the tree root.
+    NewPath(String),
+    MovePath(String, String),
+    CopyPath(String, String),
+    RemovePath(String),
     /// Show / focus / hide the terminal panel with this session
     /// (`:terminal`, `:claude`; Alt-h, Alt-c).
     Terminal(rim_core::TerminalKind),
@@ -90,6 +96,26 @@ pub fn parse(input: &str) -> Result<Vec<Command>, String> {
             None => return Err("usage: :e <file>".into()),
         },
         "tree" => vec![Edit(Action::ToggleTree)],
+        "inlays" => vec![Edit(Action::ToggleInlayHints)],
+        "new" | "mv" | "cp" | "rm" => {
+            let paths: Vec<&str> = arg.unwrap_or_default().split_whitespace().collect();
+            match (name, paths.as_slice()) {
+                ("new", [p]) => vec![Command::NewPath(p.to_string())],
+                ("rm", [p]) => vec![Command::RemovePath(p.to_string())],
+                ("mv", [a, b]) => vec![Command::MovePath(a.to_string(), b.to_string())],
+                ("cp", [a, b]) => vec![Command::CopyPath(a.to_string(), b.to_string())],
+                _ => {
+                    let usage = match name {
+                        "new" => ":new <path> (end with / for a directory)",
+                        "rm" => ":rm <path>",
+                        _ => &format!(":{name} <from> <to>"),
+                    };
+                    return Err(format!("usage: {usage} (paths can't contain spaces)"));
+                }
+            }
+        }
+        "note" => vec![Edit(Action::SetNote(arg.unwrap_or_default().to_string()))],
+        "notes" => vec![Edit(Action::ListNotes)],
         "todo" => vec![Command::Todo(
             arg.filter(|a| !a.is_empty()).map(String::from),
         )],
@@ -151,6 +177,16 @@ mod tests {
             vec![Command::Edit(Action::SaveAs("foo.rs".into()))]
         );
         assert!(parse("nope").is_err());
+        assert_eq!(
+            parse("mv src/a.rs src/b.rs").unwrap(),
+            vec![Command::MovePath("src/a.rs".into(), "src/b.rs".into())]
+        );
+        assert_eq!(
+            parse("new src/m/").unwrap(),
+            vec![Command::NewPath("src/m/".into())]
+        );
+        assert!(parse("mv src/a.rs").is_err());
+        assert!(parse("rm a b").is_err());
         assert_eq!(parse("fmt").unwrap(), vec![Command::Fmt]);
         assert_eq!(
             parse("search  foo bar ").unwrap(),

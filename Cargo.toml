@@ -30,3 +30,4 @@ rim-rust.workspace = true
 anyhow.workspace = true
 notify = "9"
 ratatui.workspace = true
+trash = "5.4.2"

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use crate::buffer::{Buffer, Position};
 
 /// Replace `start..end` (char columns, exclusive end) with `new_text`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TextEdit {
     pub start: Position,
     pub end: Position,
