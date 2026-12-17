@@ -1178,3 +1178,46 @@ fn accepting_a_completion_replaces_the_word_and_imports() {
     e.apply(Action::InsertChar(' '));
     assert!(e.completion.is_none());
 }
+
+#[test]
+fn brackets_pair_up_and_step_over() {
+    let mut e = ed("");
+    e.apply(Action::SetMode(Mode::Insert));
+    typ(&mut e, "fn f(a");
+    assert_eq!(text(&e), "fn f(a)");
+    // Typing the closer steps over the inserted one.
+    typ(&mut e, ") {");
+    assert_eq!(text(&e), "fn f(a) {}");
+    typ(&mut e, "\n");
+    assert_eq!(text(&e), "fn f(a) {\n    \n}");
+    assert_eq!(e.cursor, Position::new(1, 4));
+    // Backspace in an empty pair takes both.
+    typ(&mut e, "g(");
+    assert_eq!(text(&e), "fn f(a) {\n    g()\n}");
+    e.apply(Action::DeleteBackward);
+    assert_eq!(text(&e), "fn f(a) {\n    g\n}");
+    // No pair in front of existing code.
+    e.cursor = Position::new(1, 4);
+    typ(&mut e, "(");
+    assert_eq!(text(&e), "fn f(a) {\n    (g\n}");
+}
+
+#[test]
+fn paste_text_goes_in_as_is() {
+    let mut e = ed("fn f() {\n    x\n}");
+    e.cursor = Position::new(1, 4);
+    e.apply(Action::SetMode(Mode::Insert));
+    e.apply(Action::PasteText(
+        "let a = 1;\r\n    let b = (2;\r\n".into(),
+    ));
+    // No auto-indent, no auto-pairs, CRLF made LF; cursor after the text.
+    assert_eq!(text(&e), "fn f() {\n    let a = 1;\n    let b = (2;\nx\n}");
+    assert_eq!(e.cursor, Position::new(3, 0));
+    // In normal mode the cursor lands on the last pasted char; one undo.
+    let mut e = ed("ab");
+    e.apply(Action::PasteText("XY".into()));
+    assert_eq!(text(&e), "XYab");
+    assert_eq!(e.cursor, Position::new(0, 1));
+    e.apply(Action::Undo);
+    assert_eq!(text(&e), "ab");
+}

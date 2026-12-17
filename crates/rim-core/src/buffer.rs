@@ -308,6 +308,26 @@ impl Buffer {
         self.folds.validate(&self.text);
     }
 
+    /// The bracket at `pos` and its match, if `pos` is on a bracket in
+    /// code (not in a string or comment). With `or_before`, a bracket just
+    /// before `pos` counts too (in insert mode, right after typing it).
+    pub fn bracket_match(&self, pos: Position, or_before: bool) -> Option<(Position, Position)> {
+        let is_bracket = |p: Position| self.char_at(p).is_some_and(|c| "{}()[]".contains(c));
+        let at = if is_bracket(pos) {
+            pos
+        } else if or_before && pos.col > 0 && is_bracket(Position::new(pos.line, pos.col - 1)) {
+            Position::new(pos.line, pos.col - 1)
+        } else {
+            return None;
+        };
+        let idx = self.pos_to_char(at);
+        let (open, close) = crate::fold::bracket_pairs(&self.text)
+            .into_iter()
+            .find(|&(o, c)| o == idx || c == idx)?;
+        let other = if open == idx { close } else { open };
+        Some((at, self.char_to_pos(other)))
+    }
+
     /// Inlay hints (see [`Inlays`]).
     pub fn inlays(&self) -> &Inlays {
         &self.inlays
@@ -386,6 +406,20 @@ mod tests {
         b.delete(Position::new(0, 0), Position::new(0, 5));
         assert_eq!(b.line_string(0), "");
         assert!(b.is_dirty());
+    }
+
+    #[test]
+    fn bracket_matching_skips_strings() {
+        let b = Buffer::from_text("fn f(a: &str) {\n    g(\")\", [1]);\n}");
+        let p = Position::new;
+        assert_eq!(b.bracket_match(p(0, 14), false), Some((p(0, 14), p(2, 0))));
+        assert_eq!(b.bracket_match(p(2, 0), false), Some((p(2, 0), p(0, 14))));
+        // `)` inside the string is skipped: `g(` matches the real `)`.
+        assert_eq!(b.bracket_match(p(1, 5), false), Some((p(1, 5), p(1, 14))));
+        assert_eq!(b.bracket_match(p(1, 7), false), None);
+        // Right after a bracket, in insert mode.
+        assert_eq!(b.bracket_match(p(0, 13), false), None);
+        assert_eq!(b.bracket_match(p(0, 13), true), Some((p(0, 12), p(0, 4))));
     }
 
     #[test]

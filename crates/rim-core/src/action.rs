@@ -67,6 +67,9 @@ pub enum Action {
     PasteAfter,
     /// `P`: before the cursor (charwise) or above the line (linewise).
     PasteBefore,
+    /// Text pasted from the terminal (system clipboard): inserted at the
+    /// cursor as is, no auto-indent. One undo step.
+    PasteText(String),
 
     // --- visual mode (enter with `SetMode(Mode::Visual | Mode::VisualLine)`) ---
     /// `d` / `x` in visual mode.

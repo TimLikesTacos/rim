@@ -17,7 +17,9 @@ use ratatui::Frame;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::SetCursorStyle;
-use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+use ratatui::crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -41,7 +43,14 @@ pub type Term = Terminal<CrosstermBackend<out::Out>>;
 /// panic hook that restores the terminal.
 pub fn init() -> Term {
     let _ = enable_raw_mode();
-    let _ = execute!(std::io::stdout(), EnterAlternateScreen, EnableMouseCapture);
+    // Bracketed paste: a paste arrives as one event, not as keystrokes
+    // (which would auto-indent every line and run as commands in normal mode).
+    let _ = execute!(
+        std::io::stdout(),
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    );
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore();
@@ -54,6 +63,7 @@ pub fn restore() {
     let _ = execute!(
         std::io::stdout(),
         DisableMouseCapture,
+        DisableBracketedPaste,
         SetCursorStyle::DefaultUserShape
     );
     ratatui::restore();
@@ -340,6 +350,12 @@ fn draw_view(
         &[]
     };
 
+    // The bracket under the cursor and its match (active view only).
+    let brackets = if view.active && !editor.mode.is_prompt() {
+        buf.bracket_match(view.cursor, editor.mode == Mode::Insert)
+    } else {
+        None
+    };
     let mut lines = Vec::with_capacity(area.height as usize);
     // Closed folds take one row (their header); the lines they hide are skipped.
     let mut visible = buf.folds().visible_lines(view.scroll, buf.line_count());
@@ -370,6 +386,12 @@ fn draw_view(
             // A note was written on purpose: it beats a diagnostic, whose
             // sign and underline still show.
             inlays: line_inlays(editor, view, line_idx),
+            brackets: brackets
+                .into_iter()
+                .flat_map(|(a, b)| [a, b])
+                .filter(|p| p.line == line_idx)
+                .map(|p| p.col)
+                .collect(),
             eol: buf
                 .notes()
                 .at(line_idx)
