@@ -462,6 +462,7 @@ impl Editor {
             Action::ChangeLine => self.line_op(Op::Change, 1),
             Action::PasteAfter => self.paste(true),
             Action::PasteBefore => self.paste(false),
+            Action::PasteText(text) => self.paste_text(&text),
 
             Action::VisualDelete => self.visual_op(Op::Delete),
             Action::VisualYank => self.visual_op(Op::Yank),
@@ -1055,6 +1056,43 @@ impl Editor {
     // ------------------------------------------------------------- editing
 
     fn insert_char(&mut self, c: char) {
+        let next = self.buffer.char_at(self.cursor);
+        // Typing the closer that's already there (auto-inserted): step over.
+        if closer_of_any(c)
+            && next == Some(c)
+            && self.buffer.bracket_match(self.cursor, false).is_some()
+        {
+            self.cursor.col += 1;
+            self.desired_col = self.cursor.col;
+            return;
+        }
+        // `}` typed on the blank line above an (auto-inserted) `}`: go past
+        // that one instead, dropping the blank line.
+        if closer_of_any(c) && self.cursor.line + 1 < self.buffer.line_count() {
+            let line = self.buffer.line_string(self.cursor.line);
+            let below = self.buffer.line_string(self.cursor.line + 1);
+            let indent = leading_ws(&below).chars().count();
+            if line.trim().is_empty()
+                && self.cursor.col == line.chars().count()
+                && below.chars().nth(indent) == Some(c)
+            {
+                self.buffer.delete_line(self.cursor.line);
+                self.cursor.col = indent + 1;
+                self.desired_col = self.cursor.col;
+                return;
+            }
+        }
+        // An opener gets its closer, unless it would wrap existing code.
+        if let Some(close) = closer(c)
+            && next.is_none_or(|n| n.is_whitespace() || ")]};,.".contains(n))
+        {
+            let mut pair = String::from(c);
+            pair.push(close);
+            self.buffer.insert(self.cursor, &pair);
+            self.cursor.col += 1;
+            self.desired_col = self.cursor.col;
+            return;
+        }
         // A closing bracket typed on a blank line dedents one level.
         if matches!(c, '}' | ')' | ']') {
             let line = self.buffer.line_string(self.cursor.line);
@@ -1114,6 +1152,15 @@ impl Editor {
             let prev = Position::new(c.line - 1, self.buffer.line_len(c.line - 1));
             self.buffer.delete(prev, c);
             self.cursor = prev;
+        } else if self.mode == Mode::Insert
+            && let Some(open) = self.buffer.char_at(Position::new(c.line, c.col - 1))
+            && closer(open).is_some()
+            && self.buffer.char_at(c) == closer(open)
+        {
+            // `(|)`: an empty pair goes together.
+            let start = Position::new(c.line, c.col - 1);
+            self.buffer.delete(start, Position::new(c.line, c.col + 1));
+            self.cursor = start;
         } else {
             let line = self.buffer.line_string(c.line);
             let before: String = line.chars().take(c.col).collect();
@@ -1314,6 +1361,41 @@ impl Editor {
         }
         self.clamp_cursor();
         self.desired_col = self.cursor.col;
+    }
+
+    /// A paste from the terminal: the text goes in at the cursor exactly as
+    /// it was copied (line endings made the file's own). In insert mode the
+    /// cursor ends after it; otherwise on its last char.
+    fn paste_text(&mut self, text: &str) {
+        if self.mode.is_visual() {
+            self.set_mode(Mode::Normal);
+        }
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let text = match self.buffer.line_ending() {
+            "\n" => text,
+            eol => text.replace('\n', eol),
+        };
+        if text.is_empty() {
+            return;
+        }
+        let at = self.buffer.clamp(self.cursor);
+        let start = self.buffer.pos_to_char(at);
+        self.buffer.insert(at, &text);
+        let end = start + text.chars().count();
+        let end = if self.mode == Mode::Insert {
+            end
+        } else {
+            end - 1
+        };
+        self.cursor = self.buffer.char_to_pos(end);
+        self.clamp_cursor();
+        self.desired_col = self.cursor.col;
+        self.completion = None;
+        self.completion_quiet = Some(self.buffer.version());
+        let lines = text.lines().count();
+        if lines > 1 {
+            self.info(format!("pasted {lines} lines"));
+        }
     }
 
     fn paste(&mut self, after: bool) {
@@ -1698,6 +1780,20 @@ fn display_name(path: Option<&std::path::Path>) -> String {
 
 fn ordered<T: Ord>(a: T, b: T) -> (T, T) {
     if a <= b { (a, b) } else { (b, a) }
+}
+
+/// The closing bracket for an opening one (auto-pairs).
+fn closer(open: char) -> Option<char> {
+    match open {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '{' => Some('}'),
+        _ => None,
+    }
+}
+
+fn closer_of_any(c: char) -> bool {
+    matches!(c, ')' | ']' | '}')
 }
 
 fn leading_ws(s: &str) -> &str {

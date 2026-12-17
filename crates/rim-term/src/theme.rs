@@ -107,6 +107,14 @@ pub fn tilde() -> Style {
     Style::default().fg(GRAY)
 }
 
+/// The bracket under the cursor and its partner.
+pub fn bracket_match() -> Style {
+    Style::default()
+        .bg(SELECTION_BG)
+        .fg(YELLOW)
+        .add_modifier(Modifier::BOLD)
+}
+
 pub fn selection() -> Style {
     Style::default().bg(SELECTION_BG)
 }

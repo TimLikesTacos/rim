@@ -283,33 +283,100 @@ pub fn all_blocks(text: &Rope) -> Vec<Fold> {
 }
 
 /// Bracket pairs spanning lines, as sorted `(open line, close line)`.
-/// Brackets in strings, char literals and comments don't count. A rough
-/// lexer, Rust-flavoured; good enough for TOML/YAML/JSON braces too.
 pub(crate) fn blocks(text: &Rope) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = pairs(text)
+        .into_iter()
+        .filter(|(open, close)| close.line > open.line)
+        .map(|(open, close)| (open.line, close.line))
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// Matched bracket pairs as char indices `(open, close)`, sorted by the
+/// opener. Brackets in strings and comments don't count.
+pub fn bracket_pairs(text: &Rope) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = pairs(text)
+        .into_iter()
+        .map(|(open, close)| (open.idx, close.idx))
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// A bracket in code: where it is.
+#[derive(Debug, Clone, Copy)]
+struct At {
+    /// Char index in the text.
+    idx: usize,
+    line: usize,
+}
+
+/// Matched brackets, in closing order. Unbalanced input: a closer drops
+/// the openers above its own kind.
+fn pairs(text: &Rope) -> Vec<(At, At)> {
     let mut out = Vec::new();
-    let mut stack: Vec<(char, usize)> = Vec::new();
-    let mut chars = text.chars().peekable();
+    let mut stack: Vec<(char, At)> = Vec::new();
+    for (c, at) in code_brackets(text) {
+        let want = match c {
+            '}' => '{',
+            ')' => '(',
+            ']' => '[',
+            _ => {
+                stack.push((c, at));
+                continue;
+            }
+        };
+        if let Some(i) = stack.iter().rposition(|&(o, _)| o == want) {
+            out.push((stack[i].1, at));
+            stack.truncate(i);
+        }
+    }
+    out
+}
+
+/// A char iterator that knows how many chars it has handed out.
+#[derive(Clone)]
+struct Counted<'a> {
+    chars: std::iter::Peekable<ropey::iter::Chars<'a>>,
+    taken: usize,
+}
+
+impl Counted<'_> {
+    fn peek(&mut self) -> Option<&char> {
+        self.chars.peek()
+    }
+}
+
+impl Iterator for Counted<'_> {
+    type Item = char;
+    fn next(&mut self) -> Option<char> {
+        let c = self.chars.next()?;
+        self.taken += 1;
+        Some(c)
+    }
+}
+
+/// Every bracket outside strings, char literals and comments, in order. A
+/// rough lexer, Rust-flavoured; good enough for TOML/YAML/JSON too.
+fn code_brackets(text: &Rope) -> Vec<(char, At)> {
+    let mut out = Vec::new();
+    let mut chars = Counted {
+        chars: text.chars().peekable(),
+        taken: 0,
+    };
     let mut line = 0;
     let (mut prev2, mut prev) = ('\0', '\0');
     while let Some(c) = chars.next() {
         match c {
             '\n' => line += 1,
-            '{' | '(' | '[' => stack.push((c, line)),
-            '}' | ')' | ']' => {
-                let want = match c {
-                    '}' => '{',
-                    ')' => '(',
-                    _ => '[',
-                };
-                // Unbalanced input: drop openers until the matching one.
-                if let Some(i) = stack.iter().rposition(|&(o, _)| o == want) {
-                    let (_, open) = stack[i];
-                    stack.truncate(i);
-                    if line > open {
-                        out.push((open, line));
-                    }
-                }
-            }
+            '{' | '(' | '[' | '}' | ')' | ']' => out.push((
+                c,
+                At {
+                    idx: chars.taken - 1,
+                    line,
+                },
+            )),
             '/' if chars.peek() == Some(&'/') => {
                 for c in chars.by_ref() {
                     if c == '\n' {
@@ -409,7 +476,6 @@ pub(crate) fn blocks(text: &Rope) -> Vec<(usize, usize)> {
         }
         (prev2, prev) = (prev, c);
     }
-    out.sort_unstable();
     out
 }
 

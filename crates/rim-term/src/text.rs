@@ -135,6 +135,8 @@ pub struct Decorations<'a> {
     pub eol: Option<(String, Style)>,
     /// Inlay hints drawn between the chars, sorted by column.
     pub inlays: &'a [InlayHint],
+    /// Columns of a matched bracket pair on this line (cursor on one).
+    pub brackets: Vec<usize>,
 }
 
 /// Collects text into spans, merging runs that share a style.
@@ -203,6 +205,9 @@ pub fn render_line(
     }
     for &(s, e, color) in &deco.underlines {
         patch(s, e, theme::diagnostic_underline(color));
+    }
+    for &col in &deco.brackets {
+        patch(col, col + 1, theme::bracket_match());
     }
     if let Some((s, e)) = deco.selection {
         patch(s, e, theme::selection());

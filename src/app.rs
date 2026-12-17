@@ -259,7 +259,8 @@ impl App {
                 self.on_mouse(m, screen);
             }
             Event::Key(_) => return Ok(false),
-            // Resize, focus, paste: redraw to be safe.
+            Event::Paste(text) => self.on_paste(text),
+            // Resize, focus: redraw to be safe.
             _ => {}
         }
         Ok(true)
@@ -1403,6 +1404,41 @@ impl App {
             changed = true;
         }
         changed
+    }
+
+    /// A paste from the terminal (bracketed paste), wherever focus is.
+    fn on_paste(&mut self, text: String) {
+        self.editor.popup = None;
+        match self.editor.mode {
+            Mode::Terminal => {
+                let kind = self.editor.terminal.kind;
+                let Some(t) = self.terminals.get_mut(&kind) else {
+                    return;
+                };
+                // Pass it on as a paste if the program asked for that.
+                let bytes = if t.bracketed_paste() {
+                    format!("\x1b[200~{text}\x1b[201~")
+                } else {
+                    text
+                };
+                if let Err(e) = t.write(bytes.as_bytes()) {
+                    self.editor.error(format!("{}: {e}", kind.label()));
+                }
+            }
+            // One-line prompts take the first line.
+            Mode::Command | Mode::Search | Mode::Find => {
+                let first = text.lines().next().unwrap_or_default();
+                for c in first.chars().filter(|c| !c.is_control()) {
+                    self.editor.apply(if self.editor.mode == Mode::Find {
+                        Action::FindInput(c)
+                    } else {
+                        Action::CommandInput(c)
+                    });
+                }
+            }
+            Mode::Tree | Mode::Problems => {}
+            _ => self.editor.apply(Action::PasteText(text)),
+        }
     }
 
     fn terminal_key(&mut self, key: KeyEvent) {
